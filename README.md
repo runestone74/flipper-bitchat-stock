@@ -104,3 +104,7 @@ ufbt build
 ## Credits
 
 Thanks to Jack Dorsey and [Permissionless Tech](https://github.com/permissionlesstech/bitchat) for the original Bitchat concept and BLE mesh protocol.
+
+## Support
+
+If you find this project useful and want to support ongoing development, you can [buy me a coffee on Ko-fi](https://ko-fi.com/runestone74).
