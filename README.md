@@ -78,3 +78,7 @@ ufbt build
 - **Public `#mesh` chat only:** End-to-end encrypted private messages (Noise XX) and compressed payloads (`isCompressed` flag) are not implemented in this version.
 - **Outgoing BLE notification chunk size:** While stock firmware 1.5.1 supports `CFG_BLE_MAX_ATT_MTU = 414` bytes for incoming writes, STM32WB's `aci_gatt_update_char_value` HCI command uses a 1-byte length field (max `244` bytes per notification). Outgoing packets larger than `min(negotiated_mtu - 3, 244)` are automatically split using standard Bitchat `FRAGMENT` (`0x20`) packets.
 - **Legacy 31-byte BLE advertising packet:** To fit the 128-bit Bitchat service UUID (18 bytes) and flags (3 bytes) inside the 31-byte legacy ADV payload, the BLE GAP local device name is kept short (`bitchat`); your chosen nickname is broadcast inside signed `ANNOUNCE` packets.
+
+## Credits
+
+Thanks to Jack Dorsey and [Permissionless Tech](https://github.com/permissionlesstech/bitchat) for the original Bitchat concept and BLE mesh protocol.
