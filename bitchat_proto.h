@@ -17,6 +17,14 @@ extern "C" {
 
 #define BITCHAT_CHAR_UUID_LE     {0x5D, 0x4C, 0x3B, 0x2A, 0x1F, 0x0E, 0x9D, 0x8C,      0x5B, 0x4A, 0xF6, 0xE5, 0xD4, 0xC3, 0xB2, 0xA1}
 
+/* STM32WB aci_gap_set_discoverable() ADV_IND budget (max 31 bytes):
+ *   Flags (3 B) + TX Power Level (3 B) + 128-bit Service UUID (18 B) = 24 B.
+ *   Remaining budget for Complete Local Name AD element (len + type + name) = 7 B -> max 5 chars.
+ *   Using "BC" (2 chars -> 4 B AD element) gives 28 B total (3 B safety margin) and a valid
+ *   non-empty GAP Device Name for aci_gap_init(). */
+#define BITCHAT_BLE_ADV_LOCAL_NAME  "BC"
+#define BITCHAT_BLE_ADV_IND_MAX_LEN 31
+
 #define BITCHAT_PROTO_VERSION_1 1
 #define BITCHAT_PROTO_VERSION_2 2
 #define BITCHAT_HEADER_SIZE_V1  14

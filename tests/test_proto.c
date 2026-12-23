@@ -297,11 +297,47 @@ static void test_external_keyboard(void) {
     printf("[PASS] test_external_keyboard\n");
 }
 
+/* =========================================================================
+ * 5. BLE Advertising Budget (STM32WB 31-byte ADV_IND) & 128-bit UUID Order
+ * ========================================================================= */
+static void test_ble_adv_budget_and_uuids(void) {
+    /* STM32WB aci_gap_set_discoverable() builds ADV_IND as:
+     *   Flags (3 B) + TX Power Level (3 B) + 128-bit Service UUID (18 B) + Local Name (2 + len). */
+    const size_t flags_len = 3;
+    const size_t tx_power_len = 3;
+    const size_t svc_uuid128_len = 1 + 1 + 16; /* len + AD_TYPE(0x07) + 16-byte UUID */
+    const size_t name_chars = strlen(BITCHAT_BLE_ADV_LOCAL_NAME);
+    assert(name_chars >= 1);
+    const size_t name_ad_len = 1 + 1 + name_chars; /* len + AD_TYPE(0x09) + chars */
+    const size_t adv_total = flags_len + tx_power_len + svc_uuid128_len + name_ad_len;
+    assert(adv_total <= BITCHAT_BLE_ADV_IND_MAX_LEN);
+
+    /* Verify exact little-endian wire order of mainnet Bitchat UUIDs:
+     * Service:        F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C
+     * Characteristic: A1B2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C5D */
+    const uint8_t svc[16] = BITCHAT_SVC_UUID_LE;
+    const uint8_t expected_svc[16] = {
+        0x5C, 0x4B, 0x3A, 0x2C, 0x1D, 0x8E, 0x3F, 0x9B,
+        0x5A, 0x4C, 0x9E, 0x4A, 0x2D, 0x5E, 0x7B, 0xF4,
+    };
+    assert(memcmp(svc, expected_svc, 16) == 0);
+
+    const uint8_t chr[16] = BITCHAT_CHAR_UUID_LE;
+    const uint8_t expected_chr[16] = {
+        0x5D, 0x4C, 0x3B, 0x2A, 0x1F, 0x0E, 0x9D, 0x8C,
+        0x5B, 0x4A, 0xF6, 0xE5, 0xD4, 0xC3, 0xB2, 0xA1,
+    };
+    assert(memcmp(chr, expected_chr, 16) == 0);
+
+    printf("[PASS] test_ble_adv_budget_and_uuids (ADV_IND=%zu/31 B)\n", adv_total);
+}
+
 int main(void) {
     test_ed25519_rfc8032();
     test_bitchat_packets();
     test_dedup_frag_clock();
     test_external_keyboard();
+    test_ble_adv_budget_and_uuids();
     printf("ALL HOST TESTS PASSED.\n");
     return 0;
 }

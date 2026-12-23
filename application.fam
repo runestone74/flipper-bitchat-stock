@@ -9,7 +9,7 @@ App(
     fap_category="Bluetooth",
     fap_description="Peripheral-only Bitchat BLE #mesh client for stock firmware",
     fap_author="Rune",
-    fap_version="0.2",
+    fap_version="0.3",
     sources=[
         "bitchat_app.c",
         "bitchat_ble.c",

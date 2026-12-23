@@ -188,16 +188,32 @@ static void bitchat_ble_get_gap_config(GapConfig* config, FuriHalBleProfileParam
         k_bitchat_svc_uuid_le,
         sizeof(k_bitchat_svc_uuid_le));
 
-    /* Keep local name <= 7 chars so 3(flags) + 18(128-bit UUID) + 9(name) = 30 <= 31-byte ADV */
+    /* STM32WB aci_gap_set_discoverable() automatically emits Flags (3 B) + TX Power (3 B)
+     * plus our 128-bit Service UUID (18 B) = 24 B, leaving 7 B (max 5-char name) in the
+     * 31-byte ADV_IND payload. Exceeding 31 B causes BLE_STATUS_INVALID_PARAMS (0x12) and
+     * silently prevents advertising from starting. */
+    _Static_assert(
+        sizeof(BITCHAT_BLE_ADV_LOCAL_NAME) >= 2,
+        "GAP device name must be non-empty for aci_gap_init");
+    _Static_assert(
+        (3U + 3U + 18U + 2U + (sizeof(BITCHAT_BLE_ADV_LOCAL_NAME) - 1U)) <=
+            BITCHAT_BLE_ADV_IND_MAX_LEN,
+        "ADV_IND exceeds 31 bytes (Flags + TX Power + 128-bit UUID + Local Name)");
     config->adv_name[0] = AD_TYPE_COMPLETE_LOCAL_NAME;
-    memcpy(config->adv_name + 1, "bitchat", 8);
+    memcpy(
+        config->adv_name + 1,
+        BITCHAT_BLE_ADV_LOCAL_NAME,
+        sizeof(BITCHAT_BLE_ADV_LOCAL_NAME));
 
     /* No pairing / bonding required for Bitchat mesh peripherals */
     config->appearance_char = 0x0000;
     config->bonding_mode = false;
     config->pairing_method = GapPairingNone;
 
+    /* Offset MAC from Flipper Serial (+0) and HID (+1) so iOS CoreBluetooth never
+     * reuses cached Flipper Mobile App GATT services or bond state for Bitchat. */
     memcpy(config->mac_address, furi_hal_version_get_ble_mac(), sizeof(config->mac_address));
+    config->mac_address[2] += 2;
 
     config->conn_param.conn_int_min = 0x06; /* 7.5 ms */
     config->conn_param.conn_int_max = 0x24; /* 45 ms */

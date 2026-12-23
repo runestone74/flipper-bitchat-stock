@@ -83,6 +83,7 @@ typedef struct {
     size_t scroll_offset; /* 0 = pinned to newest */
     size_t preset_idx;
     char compose[BITCHAT_KBD_MAX_LEN + 1];
+    BtStatus bt_status;
     bool bt_connected;
     bool ble_subscribed;
     bool clock_synced;
@@ -789,6 +790,7 @@ static void on_bt_status_changed(BtStatus status, void* context) {
         app->chat_view,
         ChatViewModel * m,
         {
+            m->bt_status = status;
             m->bt_connected = conn;
             if(!conn) m->ble_subscribed = false;
         },
@@ -809,7 +811,16 @@ static void chat_draw_cb(Canvas* canvas, void* model) {
     canvas_set_color(canvas, ColorWhite);
     canvas_set_font(canvas, FontSecondary);
 
-    const char* link_str = m->ble_subscribed ? "SUB" : (m->bt_connected ? "LINK" : "ADV");
+    const char* link_str = "OFF";
+    if(m->ble_subscribed) {
+        link_str = "SUB";
+    } else if(m->bt_connected || m->bt_status == BtStatusConnected) {
+        link_str = "LINK";
+    } else if(m->bt_status == BtStatusAdvertising) {
+        link_str = "ADV";
+    } else if(m->bt_status == BtStatusUnavailable) {
+        link_str = "ERR";
+    }
     char hdr[40];
     snprintf(
         hdr,
@@ -823,9 +834,15 @@ static void chat_draw_cb(Canvas* canvas, void* model) {
     /* Message area (y=12..52) */
     canvas_set_color(canvas, ColorBlack);
     if(m->msg_count == 0) {
-        canvas_draw_str(canvas, 2, 24, "Waiting for Bitchat peer...");
-        canvas_draw_str(canvas, 2, 35, "Open Bitchat on phone.");
-        canvas_draw_str(canvas, 2, 46, "OK: send  Hold OK: menu");
+        if(m->bt_status == BtStatusOff) {
+            canvas_draw_str(canvas, 2, 24, "Bluetooth is OFF.");
+            canvas_draw_str(canvas, 2, 35, "Enable BT in Flipper Settings.");
+            canvas_draw_str(canvas, 2, 46, "Hold OK: menu");
+        } else {
+            canvas_draw_str(canvas, 2, 24, "Waiting for Bitchat peer...");
+            canvas_draw_str(canvas, 2, 35, "Open Bitchat on phone.");
+            canvas_draw_str(canvas, 2, 46, "OK: send  Hold OK: menu");
+        }
     } else {
         /* Render newest-at-bottom up to 4 lines (each 10 px) */
         size_t end_idx = (m->msg_count > m->scroll_offset) ? (m->msg_count - m->scroll_offset) : 0;
@@ -1067,6 +1084,7 @@ int32_t bitchat_stock_app(void* p) {
         ChatViewModel * m,
         {
             memset(m, 0, sizeof(*m));
+            m->bt_status = BtStatusOff;
             snprintf(m->self_nick, sizeof(m->self_nick), "%s", app->identity.nickname);
         },
         true);
