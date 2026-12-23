@@ -2,7 +2,6 @@
 #include "bitchat_proto.h"
 
 #include <furi.h>
-#include <furi_hal_random.h>
 #include <furi_hal_version.h>
 #include <gap.h>
 #include <furi_ble/event_dispatcher.h>
@@ -16,7 +15,8 @@
 
 #define TAG "BitchatBle"
 
-/* STM32WB HCI event packet headers (matching targets/f7/ble_glue) */
+/* STM32WB HCI event codes (matching targets/f7/ble_glue) */
+#define BITCHAT_HCI_DISCONNECTION_COMPLETE_EVT_CODE    0x05U
 #define BITCHAT_ACI_GATT_ATTRIBUTE_MODIFIED_VSEVT_CODE 0x0C01U
 #define BITCHAT_ACI_ATT_EXCHANGE_MTU_RESP_VSEVT_CODE   0x0C03U
 
@@ -96,6 +96,18 @@ static BleEventAckStatus bitchat_ble_event_handler(void* event, void* context) {
     const BcHciUartPckt* uart_pckt = (const BcHciUartPckt*)event;
     const BcHciEventPckt* evt_pckt = (const BcHciEventPckt*)uart_pckt->data;
 
+    if(evt_pckt->evt == BITCHAT_HCI_DISCONNECTION_COMPLETE_EVT_CODE) {
+        bool was_sub = prof->subscribed;
+        prof->subscribed = false;
+        prof->att_mtu = 23;
+        FURI_LOG_I(TAG, "Peer disconnected; reset sub/MTU");
+        if(was_sub && prof->cbs.on_subscribe) {
+            prof->cbs.on_subscribe(false, prof->cbs.context);
+        }
+        /* Let GAP handler process disconnect and restart advertising */
+        return BleEventNotAck;
+    }
+
     if(evt_pckt->evt == HCI_VENDOR_SPECIFIC_DEBUG_EVT_CODE) {
         const BcEvtBlecoreAci* aci = (const BcEvtBlecoreAci*)evt_pckt->data;
 
@@ -107,13 +119,16 @@ static BleEventAckStatus bitchat_ble_event_handler(void* event, void* context) {
                 /* CCCD write: bit 0 enables/disables notifications */
                 bool sub = (attr->Attr_Data_Length >= 1) && ((attr->Attr_Data[0] & 0x01U) != 0);
                 prof->subscribed = sub;
-                FURI_LOG_I(TAG, "CCCD notify %s", sub ? "enabled" : "disabled");
+                FURI_LOG_I(TAG, "CCCD notify %s (mtu=%u)", sub ? "enabled" : "disabled", prof->att_mtu);
                 if(prof->cbs.on_subscribe) {
                     prof->cbs.on_subscribe(sub, prof->cbs.context);
                 }
                 ret = BleEventAckFlowEnable;
             } else if(attr->Attr_Handle == prof->char_inst.handle + 1) {
-                /* Incoming Bitchat packet write from central */
+                /* Incoming Bitchat packet write chunk from central.
+                 * STM32WB delivers both single writes, multi-event writes (>243 B),
+                 * and BLE Long Writes in ascending offset order; forward each chunk
+                 * to the worker's BitchatStreamAssembler. */
                 if(attr->Attr_Data_Length > 0 && prof->cbs.on_rx) {
                     prof->cbs.on_rx(attr->Attr_Data, attr->Attr_Data_Length, prof->cbs.context);
                 }
@@ -157,7 +172,11 @@ static FuriHalBleProfileBase* bitchat_ble_start(FuriHalBleProfileParams profile_
     prof->event_handler =
         ble_event_dispatcher_register_svc_handler(bitchat_ble_event_handler, prof);
 
-    FURI_LOG_I(TAG, "Bitchat GATT service started (svc=%u, char=%u)", prof->svc_handle, prof->char_inst.handle);
+    FURI_LOG_I(
+        TAG,
+        "Bitchat GATT service started (svc=%u, char=%u)",
+        prof->svc_handle,
+        prof->char_inst.handle);
     return &prof->base;
 }
 
@@ -241,22 +260,8 @@ static bool bitchat_ble_notify_raw(BitchatBleProfile* prof, const uint8_t* data,
     return !err;
 }
 
-typedef struct {
-    BitchatBleProfile* prof;
-} BcFragEmitCtx;
-
-static bool bitchat_ble_frag_emit(const uint8_t* wire, size_t wire_len, void* ctx) {
-    BcFragEmitCtx* fc = (BcFragEmitCtx*)ctx;
-    bool ok = bitchat_ble_notify_raw(fc->prof, wire, wire_len);
-    furi_delay_ms(12);
-    return ok;
-}
-
 bool bitchat_ble_send_packet(
     FuriHalBleProfileBase* profile,
-    const uint8_t sender_id[8],
-    uint8_t orig_type,
-    uint64_t timestamp_ms,
     const uint8_t* wire,
     size_t wire_len) {
     if(!profile || profile->config != bitchat_ble_profile || !wire || wire_len == 0) {
@@ -268,15 +273,22 @@ bool bitchat_ble_send_packet(
     size_t max_chunk = (prof->att_mtu > 3) ? (size_t)(prof->att_mtu - 3) : 20;
     if(max_chunk > BITCHAT_BLE_NOTIFY_MAX_LEN) max_chunk = BITCHAT_BLE_NOTIFY_MAX_LEN;
 
-    if(wire_len <= max_chunk) {
-        return bitchat_ble_notify_raw(prof, wire, wire_len);
+    /* Stream the raw Bitchat wire packet as 1..N consecutive GATT notifications.
+     * Both iOS Bitchat (NotificationStreamAssembler) and OpenUV Bitchat (Link::written)
+     * natively reassemble raw notification chunks at any ATT MTU (including 23 B / 20 B chunks). */
+    for(size_t off = 0; off < wire_len; off += max_chunk) {
+        if(!prof->subscribed) return false;
+        size_t clen = wire_len - off;
+        if(clen > max_chunk) clen = max_chunk;
+        if(!bitchat_ble_notify_raw(prof, wire + off, clen)) {
+            FURI_LOG_W(TAG, "Notify chunk failed at off=%zu/%zu (mtu=%u)", off, wire_len, prof->att_mtu);
+            return false;
+        }
+        if(off + clen < wire_len) {
+            furi_delay_ms(8);
+        }
     }
-
-    uint8_t frag_id[8];
-    furi_hal_random_fill_buf(frag_id, sizeof(frag_id));
-    BcFragEmitCtx fc = {.prof = prof};
-    return bitchat_frag_split(
-        sender_id, orig_type, timestamp_ms, frag_id, wire, wire_len, max_chunk, bitchat_ble_frag_emit, &fc);
+    return true;
 }
 
 bool bitchat_ble_is_subscribed(FuriHalBleProfileBase* profile) {

@@ -669,6 +669,184 @@ bool bitchat_frag_split(
 }
 
 /* =========================================================================
+ * Inbound GATT Stream Assembler (matches iOS NotificationStreamAssembler
+ * & OpenUV Link::written / whole)
+ * ========================================================================= */
+
+int bitchat_expected_frame_len(const uint8_t* data, size_t len) {
+    if(!data || len == 0) return 0;
+
+    uint8_t ver = data[0];
+    if(ver != BITCHAT_PROTO_VERSION_1 && ver != BITCHAT_PROTO_VERSION_2) return -1;
+
+    size_t hdr_size =
+        (ver == BITCHAT_PROTO_VERSION_2) ? BITCHAT_HEADER_SIZE_V2 : BITCHAT_HEADER_SIZE_V1;
+    size_t prefix = hdr_size + BITCHAT_PEER_ID_SIZE;
+    if(len < prefix) return 0;
+
+    uint8_t flags = data[11];
+    uint32_t payload_len =
+        (ver == BITCHAT_PROTO_VERSION_2) ? rd_be32(data + 12) : rd_be16(data + 12);
+    if(payload_len > BITCHAT_MAX_PAYLOAD) return -1;
+
+    bool has_recip = (flags & BITCHAT_FLAG_HAS_RECIPIENT) != 0;
+    bool has_sig = (flags & BITCHAT_FLAG_HAS_SIGNATURE) != 0;
+    bool has_route = (ver >= BITCHAT_PROTO_VERSION_2) && ((flags & BITCHAT_FLAG_HAS_ROUTE) != 0);
+
+    size_t req = prefix + (has_recip ? BITCHAT_PEER_ID_SIZE : 0);
+    if(has_route) {
+        if(len <= req) return 0;
+        uint8_t route_count = data[req];
+        req += 1 + (size_t)route_count * BITCHAT_PEER_ID_SIZE;
+    }
+
+    size_t total = req + (size_t)payload_len + (has_sig ? BITCHAT_SIG_SIZE : 0);
+    if(total > BITCHAT_MAX_PACKET_WIRE) return -1;
+    return (int)total;
+}
+
+void bitchat_stream_init(BitchatStreamAssembler* st) {
+    if(!st) return;
+    memset(st, 0, sizeof(*st));
+}
+
+void bitchat_stream_reset(BitchatStreamAssembler* st) {
+    if(!st) return;
+    st->len = 0;
+    st->pad_byte = 0;
+    st->pad_rem = 0;
+}
+
+static void stream_drop_front(BitchatStreamAssembler* st, size_t n) {
+    if(n >= st->len) {
+        st->len = 0;
+    } else if(n > 0) {
+        memmove(st->buf, st->buf + n, st->len - n);
+        st->len -= n;
+    }
+}
+
+size_t bitchat_stream_feed(
+    BitchatStreamAssembler* st,
+    const uint8_t* chunk,
+    size_t chunk_len,
+    uint64_t now_ms,
+    BitchatStreamFrameFn on_frame,
+    void* ctx) {
+    if(!st || !chunk || chunk_len == 0) return 0;
+
+    if((st->len > 0 || st->pad_rem > 0) && now_ms > st->last_rx_ms &&
+       (now_ms - st->last_rx_ms) > BITCHAT_STREAM_TIMEOUT_MS) {
+        bitchat_stream_reset(st);
+    }
+    st->last_rx_ms = now_ms;
+
+    /* Consume any remaining trailing PKCS#7 padding bytes from a previous split padded frame */
+    while(st->pad_rem > 0 && chunk_len > 0) {
+        if(chunk[0] == st->pad_byte) {
+            chunk++;
+            chunk_len--;
+            st->pad_rem--;
+        } else {
+            /* Next packet started immediately without padding; abort pad skip */
+            st->pad_rem = 0;
+            st->pad_byte = 0;
+            break;
+        }
+    }
+    if(chunk_len == 0) return 0;
+
+    if(chunk_len > BITCHAT_STREAM_BUF_CAP) {
+        bitchat_stream_reset(st);
+        return 0;
+    }
+    if(st->len + chunk_len > BITCHAT_STREAM_BUF_CAP) {
+        st->len = 0;
+    }
+
+    memcpy(st->buf + st->len, chunk, chunk_len);
+    st->len += chunk_len;
+
+    size_t frames = 0;
+    while(st->len > 0) {
+        uint8_t first = st->buf[0];
+        if(first != BITCHAT_PROTO_VERSION_1 && first != BITCHAT_PROTO_VERSION_2) {
+            /* Check for leading PKCS#7 padding run (e.g. tail bytes after a padded frame) */
+            if(first >= 3) {
+                size_t pad = (size_t)first;
+                size_t check = (st->len < pad) ? st->len : pad;
+                bool all_match = true;
+                for(size_t i = 1; i < check; i++) {
+                    if(st->buf[i] != first) {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if(all_match) {
+                    if(st->len < pad) {
+                        /* Wait for the rest of this padding run */
+                        break;
+                    }
+                    stream_drop_front(st, pad);
+                    continue;
+                }
+            }
+            /* Unexpected garbage byte: drop 1 byte and resynchronize */
+            stream_drop_front(st, 1);
+            continue;
+        }
+
+        int want = bitchat_expected_frame_len(st->buf, st->len);
+        if(want == 0) {
+            /* Need more bytes to determine frame length */
+            break;
+        }
+        if(want < 0) {
+            /* Invalid header despite version byte 1/2: drop 1 byte and resync */
+            stream_drop_front(st, 1);
+            continue;
+        }
+        if((size_t)want > st->len) {
+            /* Frame is valid so far, wait for remaining bytes */
+            break;
+        }
+
+        if(on_frame) {
+            on_frame(st->buf, (size_t)want, ctx);
+        }
+        frames++;
+        stream_drop_front(st, (size_t)want);
+
+        /* Immediately consume trailing PKCS#7 padding that rounds this frame to a 256-byte block
+         * (including 1-byte 0x01 or 2-byte 0x02 pads that would otherwise look like version bytes). */
+        if(st->len > 0) {
+            uint8_t p = st->buf[0];
+            if(p >= 1 && (((size_t)want + (size_t)p) % 256U) == 0U) {
+                size_t check = (st->len < (size_t)p) ? st->len : (size_t)p;
+                bool all_match = true;
+                for(size_t i = 1; i < check; i++) {
+                    if(st->buf[i] != p) {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if(all_match) {
+                    if(st->len >= (size_t)p) {
+                        stream_drop_front(st, (size_t)p);
+                    } else {
+                        st->pad_byte = p;
+                        st->pad_rem = (uint8_t)((size_t)p - st->len);
+                        st->len = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    return frames;
+}
+
+/* =========================================================================
  * Clock Sync
  * ========================================================================= */
 

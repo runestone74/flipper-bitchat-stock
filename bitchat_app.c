@@ -128,6 +128,8 @@ typedef struct {
     BitchatIdentity identity;
     BitchatDedup dedup;
     BitchatFragTable frag_tbl;
+    BitchatStreamAssembler rx_stream;
+    uint64_t last_tx_ts_ms;
     PeerEntry peers[MAX_PEERS];
     int64_t clock_offset_ms;
     bool clock_synced;
@@ -274,7 +276,16 @@ static void config_load_or_init(BitchatApp* app) {
 
 static uint64_t app_now_ms(const BitchatApp* app) {
     uint32_t rtc = furi_hal_rtc_get_timestamp();
-    return bitchat_clock_now_ms(rtc, app->clock_offset_ms);
+    uint32_t tick_freq = furi_kernel_get_tick_frequency();
+    uint64_t sub_ms = tick_freq ? (((uint64_t)furi_get_tick() * 1000ULL / tick_freq) % 1000ULL) : 0ULL;
+    return bitchat_clock_now_ms(rtc, app->clock_offset_ms) + sub_ms;
+}
+
+static uint64_t app_next_tx_ts_ms(BitchatApp* app) {
+    uint64_t ts = app_now_ms(app);
+    if(ts <= app->last_tx_ts_ms) ts = app->last_tx_ts_ms + 1ULL;
+    app->last_tx_ts_ms = ts;
+    return ts;
 }
 
 static void chat_push_msg(
@@ -400,31 +411,25 @@ static void worker_send_packet(BitchatApp* app, const BitchatPacket* pkt) {
     if(!app->ble_profile || !bitchat_ble_is_subscribed(app->ble_profile)) return;
     size_t wlen = bitchat_packet_encode(pkt, false, app->tx_wire, sizeof(app->tx_wire));
     if(wlen == 0) return;
-    bitchat_ble_send_packet(
-        app->ble_profile,
-        app->identity.peer_id,
-        pkt->type,
-        pkt->timestamp_ms,
-        app->tx_wire,
-        wlen);
+    bitchat_ble_send_packet(app->ble_profile, app->tx_wire, wlen);
 }
 
 static void worker_send_announce(BitchatApp* app) {
-    if(bitchat_build_announce(&app->identity, app_now_ms(app), &app->tx_pkt)) {
+    if(bitchat_build_announce(&app->identity, app_next_tx_ts_ms(app), &app->tx_pkt)) {
         bitchat_dedup_check_and_add(&app->dedup, &app->tx_pkt);
         worker_send_packet(app, &app->tx_pkt);
     }
 }
 
 static void worker_send_leave(BitchatApp* app) {
-    if(bitchat_build_leave(&app->identity, app_now_ms(app), &app->tx_pkt)) {
+    if(bitchat_build_leave(&app->identity, app_next_tx_ts_ms(app), &app->tx_pkt)) {
         worker_send_packet(app, &app->tx_pkt);
     }
 }
 
 static void worker_send_message(BitchatApp* app, const char* text) {
     if(!text || text[0] == '\0') return;
-    if(bitchat_build_message(&app->identity, app_now_ms(app), text, &app->tx_pkt)) {
+    if(bitchat_build_message(&app->identity, app_next_tx_ts_ms(app), text, &app->tx_pkt)) {
         bitchat_dedup_check_and_add(&app->dedup, &app->tx_pkt);
         worker_send_packet(app, &app->tx_pkt);
         chat_push_msg(app, app->identity.nickname, text, true, false);
@@ -435,16 +440,19 @@ static void worker_handle_nonfrag_packet(BitchatApp* app, const BitchatPacket* p
     /* Ignore own echoed packets */
     if(memcmp(pkt->sender_id, app->identity.peer_id, BITCHAT_PEER_ID_SIZE) == 0) return;
 
-    /* Observe peer clock for RTC drift compensation */
+    /* Observe peer clock for RTC drift compensation (Flipper RTC is local time, e.g. UTC+1) */
+    bool need_reannounce = false;
     uint32_t rtc = furi_hal_rtc_get_timestamp();
     if(bitchat_clock_observe_peer_ts(rtc, pkt->timestamp_ms, &app->clock_offset_ms)) {
         app->clock_synced = true;
+        app->last_tx_ts_ms = 0;
         config_save(app);
         with_view_model(
             app->chat_view,
             ChatViewModel * m,
             { m->clock_synced = true; },
             true);
+        need_reannounce = true;
     }
 
     if(!bitchat_dedup_check_and_add(&app->dedup, pkt)) return;
@@ -460,6 +468,7 @@ static void worker_handle_nonfrag_packet(BitchatApp* app, const BitchatPacket* p
                     char sys[48];
                     snprintf(sys, sizeof(sys), "%s joined", ann.nickname);
                     chat_push_msg(app, "*", sys, false, true);
+                    need_reannounce = true;
                 }
             }
         }
@@ -514,6 +523,10 @@ static void worker_handle_nonfrag_packet(BitchatApp* app, const BitchatPacket* p
             remove_peer(app, pkt->sender_id);
             chat_push_msg(app, "*", sys, false, true);
         }
+    }
+
+    if(need_reannounce) {
+        worker_send_announce(app);
     }
 }
 
@@ -697,9 +710,17 @@ poll_uart:
  * Worker Thread
  * ========================================================================= */
 
+static void worker_on_stream_frame(const uint8_t* frame, size_t frame_len, void* ctx) {
+    BitchatApp* app = (BitchatApp*)ctx;
+    if(bitchat_packet_decode(frame, frame_len, &app->rx_pkt)) {
+        worker_handle_decoded_packet(app, &app->rx_pkt);
+    }
+}
+
 static int32_t bitchat_worker_thread(void* context) {
     BitchatApp* app = (BitchatApp*)context;
     uint32_t last_announce_tick = 0;
+    bitchat_stream_init(&app->rx_stream);
 
     while(true) {
         WorkerEvent* ev = NULL;
@@ -710,10 +731,15 @@ static int32_t bitchat_worker_thread(void* context) {
                 worker_send_leave(app);
                 stop = true;
             } else if(ev->type == WorkerEvBleRx) {
-                if(bitchat_packet_decode(ev->data, ev->len, &app->rx_pkt)) {
-                    worker_handle_decoded_packet(app, &app->rx_pkt);
-                }
+                bitchat_stream_feed(
+                    &app->rx_stream,
+                    ev->data,
+                    ev->len,
+                    app_now_ms(app),
+                    worker_on_stream_frame,
+                    app);
             } else if(ev->type == WorkerEvBleSub) {
+                bitchat_stream_reset(&app->rx_stream);
                 with_view_model(
                     app->chat_view,
                     ChatViewModel * m,

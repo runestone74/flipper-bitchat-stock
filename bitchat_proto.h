@@ -208,6 +208,39 @@ bool bitchat_frag_split(
     BitchatFragEmitFn emit,
     void* ctx);
 
+/* Inbound GATT write / notification stream assembler
+ * Reassembles raw BLE write chunks, STM32WB split HCI events (>243 B),
+ * BLE Long Writes, and PKCS#7-padded frames (256 B+) into complete Bitchat frames. */
+#define BITCHAT_STREAM_BUF_CAP    2048
+#define BITCHAT_STREAM_TIMEOUT_MS 4000ULL
+
+typedef struct {
+    uint8_t buf[BITCHAT_STREAM_BUF_CAP];
+    size_t len;
+    uint64_t last_rx_ms;
+    uint8_t pad_byte;
+    uint8_t pad_rem;
+} BitchatStreamAssembler;
+
+typedef void (*BitchatStreamFrameFn)(const uint8_t* frame, size_t frame_len, void* ctx);
+
+/* Inspects a wire buffer prefix and computes expected unpadded frame length.
+ * Returns >0 for exact frame length, 0 if more bytes are needed, -1 if invalid. */
+int bitchat_expected_frame_len(const uint8_t* data, size_t len);
+
+void bitchat_stream_init(BitchatStreamAssembler* st);
+void bitchat_stream_reset(BitchatStreamAssembler* st);
+
+/* Feeds an incoming BLE chunk into the assembler and invokes on_frame for each complete frame.
+ * Returns the number of complete frames emitted. */
+size_t bitchat_stream_feed(
+    BitchatStreamAssembler* st,
+    const uint8_t* chunk,
+    size_t chunk_len,
+    uint64_t now_ms,
+    BitchatStreamFrameFn on_frame,
+    void* ctx);
+
 /* Clock synchronization helper */
 uint64_t bitchat_clock_now_ms(uint32_t rtc_unix_sec, int64_t offset_ms);
 bool bitchat_clock_observe_peer_ts(

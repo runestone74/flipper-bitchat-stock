@@ -332,12 +332,132 @@ static void test_ble_adv_budget_and_uuids(void) {
     printf("[PASS] test_ble_adv_budget_and_uuids (ADV_IND=%zu/31 B)\n", adv_total);
 }
 
+/* =========================================================================
+ * 6. Inbound GATT Stream Assembler (STM32WB split writes, MTU=23/185, PKCS#7)
+ * ========================================================================= */
+typedef struct {
+    size_t count;
+    size_t lens[8];
+    uint8_t frames[8][BITCHAT_MAX_PACKET_WIRE];
+} StreamCapture;
+
+static void capture_frame(const uint8_t* frame, size_t len, void* ctx) {
+    StreamCapture* cap = (StreamCapture*)ctx;
+    assert(cap->count < 8);
+    assert(len <= BITCHAT_MAX_PACKET_WIRE);
+    memcpy(cap->frames[cap->count], frame, len);
+    cap->lens[cap->count] = len;
+    cap->count++;
+}
+
+static void test_stream_assembler(void) {
+    uint8_t ed_seed[32], noise_priv[32];
+    for(int i = 0; i < 32; i++) {
+        ed_seed[i] = (uint8_t)(0x31 + i);
+        noise_priv[i] = (uint8_t)(0x71 + i);
+    }
+    BitchatIdentity id;
+    bitchat_identity_init(&id, ed_seed, noise_priv, "iphone");
+
+    BitchatPacket ann_pkt, msg_pkt;
+    assert(bitchat_build_announce(&id, 1766500000100ULL, &ann_pkt));
+    assert(bitchat_build_message(&id, 1766500000200ULL, "Hello from iPhone!", &msg_pkt));
+
+    /* Case A: iOS 256-byte PKCS#7 padded ANNOUNCE + MESSAGE split as STM32WB 243 + 13 B HCI events */
+    uint8_t ann_padded[512], msg_padded[512];
+    size_t ann_pad_len = bitchat_packet_encode(&ann_pkt, true, ann_padded, sizeof(ann_padded));
+    size_t msg_pad_len = bitchat_packet_encode(&msg_pkt, true, msg_padded, sizeof(msg_padded));
+    assert(ann_pad_len == 256);
+    assert(msg_pad_len == 256);
+
+    BitchatStreamAssembler st;
+    StreamCapture cap;
+    bitchat_stream_init(&st);
+    memset(&cap, 0, sizeof(cap));
+
+    assert(bitchat_stream_feed(&st, ann_padded, 243, 1000, capture_frame, &cap) == 1);
+    assert(bitchat_stream_feed(&st, ann_padded + 243, 13, 1005, capture_frame, &cap) == 0);
+    assert(st.len == 0 && st.pad_rem == 0);
+
+    assert(bitchat_stream_feed(&st, msg_padded, 243, 1010, capture_frame, &cap) == 1);
+    assert(bitchat_stream_feed(&st, msg_padded + 243, 13, 1015, capture_frame, &cap) == 0);
+    assert(st.len == 0 && st.pad_rem == 0);
+    assert(cap.count == 2);
+
+    BitchatPacket dec_ann, dec_msg;
+    assert(bitchat_packet_decode(cap.frames[0], cap.lens[0], &dec_ann));
+    assert(dec_ann.type == BITCHAT_TYPE_ANNOUNCE);
+    BitchatAnnounce ann;
+    assert(bitchat_announce_decode(dec_ann.payload, dec_ann.payload_len, &ann));
+    assert(strcmp(ann.nickname, "iphone") == 0);
+    assert(bitchat_packet_verify(&dec_ann, ann.sign_pub));
+
+    assert(bitchat_packet_decode(cap.frames[1], cap.lens[1], &dec_msg));
+    assert(dec_msg.type == BITCHAT_TYPE_MESSAGE);
+    assert(dec_msg.payload_len == strlen("Hello from iPhone!"));
+    assert(memcmp(dec_msg.payload, "Hello from iPhone!", dec_msg.payload_len) == 0);
+    assert(bitchat_packet_verify(&dec_msg, ann.sign_pub));
+
+    /* Case B: Unpadded OpenUV MESSAGE split into 20-byte MTU=23 chunks + back-to-back ANNOUNCE */
+    uint8_t msg_raw[512], ann_raw[512], combined[1024];
+    size_t msg_raw_len = bitchat_packet_encode(&msg_pkt, false, msg_raw, sizeof(msg_raw));
+    size_t ann_raw_len = bitchat_packet_encode(&ann_pkt, false, ann_raw, sizeof(ann_raw));
+    assert(msg_raw_len > 20 && msg_raw_len < 200);
+    memcpy(combined, msg_raw, msg_raw_len);
+    memcpy(combined + msg_raw_len, ann_raw, ann_raw_len);
+    size_t total_raw = msg_raw_len + ann_raw_len;
+
+    bitchat_stream_init(&st);
+    memset(&cap, 0, sizeof(cap));
+    for(size_t off = 0; off < total_raw; off += 20) {
+        size_t clen = (total_raw - off > 20) ? 20 : (total_raw - off);
+        bitchat_stream_feed(&st, combined + off, clen, 2000 + off, capture_frame, &cap);
+    }
+    assert(cap.count == 2);
+    assert(cap.lens[0] == msg_raw_len);
+    assert(cap.lens[1] == ann_raw_len);
+    assert(st.len == 0);
+
+    /* Case C: 1-byte PKCS#7 pad edge case (255-byte frame + 1 byte of 0x01) followed by next packet */
+    char long_msg[170];
+    memset(long_msg, 'A', 169);
+    long_msg[169] = '\0';
+    BitchatPacket edge_pkt;
+    assert(bitchat_build_message(&id, 1766500000300ULL, long_msg, &edge_pkt));
+    uint8_t edge_wire[512];
+    size_t edge_unpadded = bitchat_packet_encode(&edge_pkt, false, edge_wire, sizeof(edge_wire));
+    assert(edge_unpadded == 14 + 8 + 169 + 64); /* 255 bytes! */
+    size_t edge_padded = bitchat_packet_encode(&edge_pkt, true, edge_wire, sizeof(edge_wire));
+    assert(edge_padded == 256 && edge_wire[255] == 0x01);
+
+    bitchat_stream_init(&st);
+    memset(&cap, 0, sizeof(cap));
+    bitchat_stream_feed(&st, edge_wire, 182, 3000, capture_frame, &cap);
+    bitchat_stream_feed(&st, edge_wire + 182, 74, 3005, capture_frame, &cap);
+    bitchat_stream_feed(&st, msg_raw, msg_raw_len, 3010, capture_frame, &cap);
+    assert(cap.count == 2);
+    assert(cap.lens[0] == 255);
+    assert(cap.lens[1] == msg_raw_len);
+    assert(st.len == 0);
+
+    /* Case D: Stale partial buffer expires after BITCHAT_STREAM_TIMEOUT_MS */
+    bitchat_stream_init(&st);
+    memset(&cap, 0, sizeof(cap));
+    bitchat_stream_feed(&st, msg_raw, 15, 4000, capture_frame, &cap);
+    assert(st.len == 15);
+    assert(bitchat_stream_feed(&st, msg_raw, msg_raw_len, 9000, capture_frame, &cap) == 1);
+    assert(cap.count == 1 && cap.lens[0] == msg_raw_len);
+
+    printf("[PASS] test_stream_assembler (STM32WB 243+13, MTU=23 20B, 255+1B pad, timeout)\n");
+}
+
 int main(void) {
     test_ed25519_rfc8032();
     test_bitchat_packets();
     test_dedup_frag_clock();
     test_external_keyboard();
     test_ble_adv_budget_and_uuids();
+    test_stream_assembler();
     printf("ALL HOST TESTS PASSED.\n");
     return 0;
 }
