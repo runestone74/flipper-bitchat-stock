@@ -4,6 +4,16 @@ A peripheral-only **Bitchat BLE** client (`.fap`) for the **Flipper Zero** that 
 
 Nearby iPhone, Android, or Mac devices running [bitchat](https://github.com/permissionlesstech/bitchat) act as BLE centrals, automatically discover the Flipper via the Bitchat mainnet 128-bit service UUID, and connect without pairing so you can read and send signed messages in public `#mesh` chat.
 
+## Screenshots
+
+| Waiting for peers | Active #mesh chat |
+| --- | --- |
+| ![Waiting for a Bitchat peer](screenshots/01_waiting.png) | ![Active chat with two peers](screenshots/02_chat.png) |
+
+| On-screen keyboard | Bitchat menu |
+| --- | --- |
+| ![On-screen keyboard](screenshots/03_keyboard.png) | ![Bitchat menu](screenshots/04_menu.png) |
+
 ## Features
 
 - **Official Stock Firmware Compatible:** Built against the official Flipper Zero release SDK (`1.5.1`) using only exported stock `furi_ble` GATT peripheral APIs (`bt_profile_start`, `bt_profile_restore_default`, `ble_gatt_service_add`, `ble_gatt_characteristic_init`, `ble_gatt_characteristic_update`, `ble_event_dispatcher_register_svc_handler`).
