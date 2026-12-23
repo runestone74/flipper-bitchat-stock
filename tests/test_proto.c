@@ -5,6 +5,8 @@
 
 #include "bitchat_kbd.h"
 #include "bitchat_utf8.h"
+#include "crypto/noise_xx.h"
+#include "crypto/inflate_tiny.h"
 #include "bitchat_proto.h"
 #include "crypto/ed25519_compact.h"
 
@@ -586,6 +588,283 @@ static void test_utf8_swedish_and_keyboard(void) {
     printf("[PASS] test_utf8_swedish_and_keyboard (UTF-8 decode/decompose/truncate/packets/UART kbd)\n");
 }
 
+
+static void test_config_and_presets(void) {
+    /* 1. Backwards-compatible v0.5 config (no alerts= line) defaults to AlertAll */
+    {
+        const char* v05_cfg =
+            "nick=flipper\n"
+            "ed_seed=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n"
+            "noise_priv=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\n"
+            "clock_offset=-3600000\n";
+        BitchatConfig cfg;
+        bitchat_config_parse(v05_cfg, &cfg);
+        assert(strcmp(cfg.nickname, "flipper") == 0);
+        assert(cfg.has_ed_seed && cfg.ed_seed[0] == 0x01 && cfg.ed_seed[31] == 0x20);
+        assert(cfg.has_noise_priv && cfg.noise_priv[0] == 0x21 && cfg.noise_priv[31] == 0x40);
+        assert(cfg.has_clock_offset && cfg.clock_offset_ms == -3600000LL);
+        assert(cfg.alert_mode == BitchatAlertAll);
+        assert(cfg.cfg_presets.count == 0);
+    }
+
+    /* 2. Round-trip config format + parse with alerts=vibe_led and preset= lines */
+    {
+        uint8_t ed[32], np[32];
+        for(int i = 0; i < 32; i++) {
+            ed[i] = (uint8_t)(0x10 + i);
+            np[i] = (uint8_t)(0x50 + i);
+        }
+        BitchatIdentity id;
+        bitchat_identity_init(&id, ed, np, "nordic");
+        char buf[512];
+        size_t n = bitchat_config_format(&id, 12345LL, BitchatAlertVibeLed, buf, sizeof(buf));
+        assert(n > 0 && n < sizeof(buf));
+        strcat(buf, "preset=Custom 1\npreset=Custom 2\n");
+
+        BitchatConfig cfg;
+        bitchat_config_parse(buf, &cfg);
+        assert(strcmp(cfg.nickname, "nordic") == 0);
+        assert(cfg.has_ed_seed && memcmp(cfg.ed_seed, ed, 32) == 0);
+        assert(cfg.has_noise_priv && memcmp(cfg.noise_priv, np, 32) == 0);
+        assert(cfg.clock_offset_ms == 12345LL);
+        assert(cfg.alert_mode == BitchatAlertVibeLed);
+        assert(cfg.cfg_presets.count == 2);
+        assert(strcmp(cfg.cfg_presets.items[0], "Custom 1") == 0);
+        assert(strcmp(cfg.cfg_presets.items[1], "Custom 2") == 0);
+    }
+
+    /* 3. Custom presets.txt parsing: comments, blanks, CRLF, UTF-8 truncation, max 16 */
+    {
+        const char* txt =
+            "# Comment line\r\n"
+            "   \r\n"
+            "  QRV on #mesh  \r\n"
+            "# Another comment\n"
+            "Hej \xC3\xA5\xC3\xA4\xC3\xB6!\n"
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\xC3\xA5\n";
+        BitchatPresets p;
+        assert(bitchat_presets_parse_buffer(&p, txt, strlen(txt)));
+        assert(p.count == 3);
+        assert(strcmp(p.items[0], "QRV on #mesh") == 0);
+        assert(strcmp(p.items[1], "Hej \xC3\xA5\xC3\xA4\xC3\xB6!") == 0);
+        assert(strlen(p.items[2]) == 63);
+    }
+
+    /* 4. Empty / comments-only presets.txt falls back cleanly */
+    {
+        const char* empty_txt = "# only comments\n   \r\n";
+        BitchatPresets p;
+        assert(!bitchat_presets_parse_buffer(&p, empty_txt, strlen(empty_txt)));
+        bitchat_presets_init_defaults(&p);
+        assert(p.count == 5);
+        assert(strcmp(p.items[0], "Hello from Flipper!") == 0);
+    }
+
+    printf("[PASS] test_config_and_presets (v0.5 compat, alerts persistence, presets.txt)\n");
+}
+
+static void test_compressed_packets(void) {
+    const char* expected =
+        "Hello from Bitchat mobile app! This is a long compressed message with repeated text to "
+        "trigger dynamic Huffman DEFLATE compression: Hello from Bitchat! Hello from Bitchat! "
+        "Swedish: \xC3\xA5\xC3\xA4\xC3\xB6\xC3\x85\xC3\x84\xC3\x96.";
+    const size_t orig_len = 194U;
+    assert(strlen(expected) == orig_len);
+
+    static const uint8_t raw_deflate[] = { 0x6d,0x8e,0xbb,0x0d,0xc2,0x40,0x10,0x05,0x5b,0x79,0x6e,0x80,0x02,0x9c,0x81,0x30,0x72,0x40,0x06,0x0d,0x2c,0xf6,0xfa,0x6e,0xa5,0xfb,0xe9,0x6e,0x91,0x21,0x87,0x16,0xa8,0x00,0x5a,0xa0,0x81,0x6b,0x0c,0x47,0x24,0x20,0x8d,0xf4,0xa4,0x09,0x9e,0xa6,0x67,0xe7,0x22,0xa6,0x1c,0x3d,0x36,0xa2,0x83,0x25,0x85,0x8f,0x27,0x71,0x0c,0x4a,0xa9,0xc1,0xd1,0x4a,0xc1,0x02,0xc1,0xc5,0x60,0x30,0x44,0x9f,0x32,0x97,0xc2,0x23,0xfc,0x32,0x64,0x18,0xb3,0xa8,0x45,0xe6,0xc4,0xa4,0x8b,0x55,0xbe,0x28,0x34,0x42,0xb3,0x18,0xc3,0x19,0xe3,0x35,0x90,0x97,0x01,0xfd,0x79,0x9a,0x3c,0x05,0x6c,0xbb,0xdd,0x7e,0x7d,0xec,0xbe,0x47,0x12,0x43,0x8b,0xfe,0xa7,0xa1,0xf9,0xeb,0x0e,0x33,0x8f,0x52,0x6c,0x8b,0xfa,0xaa,0xcf,0xfa,0xae,0xf7,0x7a,0xab,0x8f,0xd5,0x07 };
+    static const uint8_t zlib_wrapped[] = { 0x78,0x9c,0x6d,0x8e,0xbb,0x0d,0xc2,0x40,0x10,0x05,0x5b,0x79,0x6e,0x80,0x02,0x9c,0x81,0x30,0x72,0x40,0x06,0x0d,0x2c,0xf6,0xfa,0x6e,0xa5,0xfb,0xe9,0x6e,0x91,0x21,0x87,0x16,0xa8,0x00,0x5a,0xa0,0x81,0x6b,0x0c,0x47,0x24,0x20,0x8d,0xf4,0xa4,0x09,0x9e,0xa6,0x67,0xe7,0x22,0xa6,0x1c,0x3d,0x36,0xa2,0x83,0x25,0x85,0x8f,0x27,0x71,0x0c,0x4a,0xa9,0xc1,0xd1,0x4a,0xc1,0x02,0xc1,0xc5,0x60,0x30,0x44,0x9f,0x32,0x97,0xc2,0x23,0xfc,0x32,0x64,0x18,0xb3,0xa8,0x45,0xe6,0xc4,0xa4,0x8b,0x55,0xbe,0x28,0x34,0x42,0xb3,0x18,0xc3,0x19,0xe3,0x35,0x90,0x97,0x01,0xfd,0x79,0x9a,0x3c,0x05,0x6c,0xbb,0xdd,0x7e,0x7d,0xec,0xbe,0x47,0x12,0x43,0x8b,0xfe,0xa7,0xa1,0xf9,0xeb,0x0e,0x33,0x8f,0x52,0x6c,0x8b,0xfa,0xaa,0xcf,0xfa,0xae,0xf7,0x7a,0xab,0x8f,0xd5,0x07,0xb0,0xbd,0x48,0xed };
+
+    /* 1. Build a real v1 BitchatPacket with isCompressed flag (0x04): 2-byte BE orig_len + raw DEFLATE */
+    uint8_t wire[512];
+    size_t pos = 0;
+    uint16_t wire_payload_len = (uint16_t)(2 + sizeof(raw_deflate));
+    wire[pos++] = BITCHAT_PROTO_VERSION_1;
+    wire[pos++] = BITCHAT_TYPE_MESSAGE;
+    wire[pos++] = 7;
+    for(int i = 0; i < 8; i++) wire[pos++] = (uint8_t)(i + 1);
+    wire[pos++] = BITCHAT_FLAG_IS_COMPRESSED;
+    wire[pos++] = (uint8_t)(wire_payload_len >> 8);
+    wire[pos++] = (uint8_t)(wire_payload_len & 0xFF);
+    for(int i = 0; i < 8; i++) wire[pos++] = (uint8_t)(0xA0 + i);
+    wire[pos++] = (uint8_t)(orig_len >> 8);
+    wire[pos++] = (uint8_t)(orig_len & 0xFF);
+    memcpy(wire + pos, raw_deflate, sizeof(raw_deflate));
+    pos += sizeof(raw_deflate);
+
+    BitchatPacket dec;
+    assert(bitchat_packet_decode(wire, pos, &dec));
+    assert(dec.is_compressed);
+    assert(dec.payload_len == orig_len);
+    assert(memcmp(dec.payload, expected, orig_len) == 0);
+
+    /* 2. Zlib-wrapped fallback also decompresses cleanly */
+    uint8_t out_z[256];
+    assert(bc_inflate_exact(zlib_wrapped, sizeof(zlib_wrapped), out_z, orig_len));
+    assert(memcmp(out_z, expected, orig_len) == 0);
+
+    /* 3. Wrong declared original length must be rejected */
+    wire[22] = (uint8_t)((orig_len + 1) >> 8);
+    wire[23] = (uint8_t)((orig_len + 1) & 0xFF);
+    assert(!bitchat_packet_decode(wire, pos, &dec));
+
+    /* 4. Oversized / zip-bomb declared original length (> BITCHAT_MAX_PAYLOAD) must be rejected */
+    wire[22] = 0x10;
+    wire[23] = 0x00;
+    assert(!bitchat_packet_decode(wire, pos, &dec));
+
+    /* 5. Corrupted deflate bytes must be rejected */
+    wire[22] = (uint8_t)(orig_len >> 8);
+    wire[23] = (uint8_t)(orig_len & 0xFF);
+    wire[26] ^= 0xFF;
+    assert(!bitchat_packet_decode(wire, pos, &dec));
+
+    printf("[PASS] test_compressed_packets (raw DEFLATE, zlib fallback, malformed/oversized rejection)\n");
+}
+
+static void test_chacha20_poly1305_rfc8439(void) {
+    /* RFC 8439 Section 2.8.2 AEAD test vector */
+    static const uint8_t key[32] = {
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
+        0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f,
+    };
+    static const uint8_t nonce[12] = {
+        0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+    };
+    static const uint8_t aad[12] = {
+        0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+    };
+    const char* pt_str =
+        "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    size_t pt_len = strlen(pt_str);
+
+    static const uint8_t exp_ct[114] = {
+        0xd3, 0x1a, 0x8d, 0x34, 0x64, 0x8e, 0x60, 0xdb, 0x7b, 0x86, 0xaf, 0xbc, 0x53, 0xef, 0x7e, 0xc2,
+        0xa4, 0xad, 0xed, 0x51, 0x29, 0x6e, 0x08, 0xfe, 0xa9, 0xe2, 0xb5, 0xa7, 0x36, 0xee, 0x62, 0xd6,
+        0x3d, 0xbe, 0xa4, 0x5e, 0x8c, 0xa9, 0x67, 0x12, 0x82, 0xfa, 0xfb, 0x69, 0xda, 0x92, 0x72, 0x8b,
+        0x1a, 0x71, 0xde, 0x0a, 0x9e, 0x06, 0x0b, 0x29, 0x05, 0xd6, 0xa5, 0xb6, 0x7e, 0xcd, 0x3b, 0x36,
+        0x92, 0xdd, 0xbd, 0x7f, 0x2d, 0x77, 0x8b, 0x8c, 0x98, 0x03, 0xae, 0xe3, 0x28, 0x09, 0x1b, 0x58,
+        0xfa, 0xb3, 0x24, 0xe4, 0xfa, 0xd6, 0x75, 0x94, 0x55, 0x85, 0x80, 0x8b, 0x48, 0x31, 0xd7, 0xbc,
+        0x3f, 0xf4, 0xde, 0xf0, 0x8e, 0x4b, 0x7a, 0x9d, 0xe5, 0x76, 0xd2, 0x65, 0x86, 0xce, 0xc6, 0x4b,
+        0x61, 0x16,
+    };
+    static const uint8_t exp_tag[16] = {
+        0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06, 0x91,
+    };
+
+    uint8_t ct[128], tag[16], dec[128];
+    bc_chacha20_poly1305_encrypt(
+        key, nonce, aad, sizeof(aad), (const uint8_t*)pt_str, pt_len, ct, tag);
+    assert(pt_len == sizeof(exp_ct));
+    assert(memcmp(ct, exp_ct, sizeof(exp_ct)) == 0);
+    assert(memcmp(tag, exp_tag, sizeof(exp_tag)) == 0);
+
+    assert(bc_chacha20_poly1305_decrypt(key, nonce, aad, sizeof(aad), ct, pt_len, tag, dec));
+    assert(memcmp(dec, pt_str, pt_len) == 0);
+
+    ct[10] ^= 0x01;
+    assert(!bc_chacha20_poly1305_decrypt(key, nonce, aad, sizeof(aad), ct, pt_len, tag, dec));
+    ct[10] ^= 0x01;
+    tag[0] ^= 0x80;
+    assert(!bc_chacha20_poly1305_decrypt(key, nonce, aad, sizeof(aad), ct, pt_len, tag, dec));
+
+    printf("[PASS] test_chacha20_poly1305_rfc8439 (RFC 8439 section 2.8.2 vector + tamper reject)\n");
+}
+
+static void test_noise_xx_and_private_dm(void) {
+    uint8_t a_ed[32], a_np[32], b_ed[32], b_np[32], e_a[32], e_b[32];
+    for(int i = 0; i < 32; i++) {
+        a_ed[i] = (uint8_t)(0x11 + i);
+        a_np[i] = (uint8_t)(0x22 + i);
+        b_ed[i] = (uint8_t)(0x33 + i);
+        b_np[i] = (uint8_t)(0x44 + i);
+        e_a[i] = (uint8_t)(0x55 + i);
+        e_b[i] = (uint8_t)(0x66 + i);
+    }
+
+    BitchatIdentity alice, bob;
+    bitchat_identity_init(&alice, a_ed, a_np, "alice");
+    bitchat_identity_init(&bob, b_ed, b_np, "bob");
+
+    BcNoiseHandshake hs_a, hs_b;
+    bc_noise_hs_init(&hs_a, BcNoiseRoleInitiator, alice.noise_priv, alice.noise_pub);
+    bc_noise_hs_init(&hs_b, BcNoiseRoleResponder, bob.noise_priv, bob.noise_pub);
+
+    uint8_t m1[128], m2[128], m3[128], pbuf[32];
+    size_t m1_len = 0, m2_len = 0, m3_len = 0, plen = 0;
+
+    /* Msg 1: Alice -> Bob (32 bytes) */
+    assert(bc_noise_hs_write_msg(&hs_a, e_a, NULL, 0, m1, sizeof(m1), &m1_len));
+    assert(m1_len == 32);
+    assert(bc_noise_hs_read_msg(&hs_b, m1, m1_len, pbuf, sizeof(pbuf), &plen));
+    assert(plen == 0);
+
+    /* Msg 2: Bob -> Alice (96 bytes) */
+    assert(bc_noise_hs_write_msg(&hs_b, e_b, NULL, 0, m2, sizeof(m2), &m2_len));
+    assert(m2_len == 96);
+    assert(bc_noise_hs_read_msg(&hs_a, m2, m2_len, pbuf, sizeof(pbuf), &plen));
+    assert(plen == 0);
+    assert(hs_a.has_rs && memcmp(hs_a.rs_pub, bob.noise_pub, 32) == 0);
+
+    /* Msg 3: Alice -> Bob (64 bytes) */
+    assert(bc_noise_hs_write_msg(&hs_a, NULL, NULL, 0, m3, sizeof(m3), &m3_len));
+    assert(m3_len == 64);
+    assert(bc_noise_hs_read_msg(&hs_b, m3, m3_len, pbuf, sizeof(pbuf), &plen));
+    assert(plen == 0);
+    assert(hs_b.has_rs && memcmp(hs_b.rs_pub, alice.noise_pub, 32) == 0);
+
+    assert(bc_noise_hs_is_complete(&hs_a) && bc_noise_hs_is_complete(&hs_b));
+
+    BcNoiseCipher a_tx, a_rx, b_tx, b_rx;
+    assert(bc_noise_hs_split(&hs_a, &a_tx, &a_rx, true));
+    assert(bc_noise_hs_split(&hs_b, &b_tx, &b_rx, true));
+
+    /* Bidirectional PrivateMessagePacket DM round-trip over BITCHAT_TYPE_NOISE_ENCRYPTED */
+    uint8_t pt[256], ct[300], dec_pt[256], wire[512];
+    size_t ct_len = 0, dec_len = 0;
+
+    const char* dm1 = "Secret DM with \xC3\xA5\xC3\xA4\xC3\xB6!";
+    size_t pt_len = bitchat_private_msg_encode("msg-0001", dm1, pt, sizeof(pt));
+    assert(pt_len > 0);
+    assert(bc_noise_cipher_encrypt(&a_tx, NULL, 0, pt, pt_len, ct, sizeof(ct), &ct_len));
+    assert(ct[0] == 0 && ct[1] == 0 && ct[2] == 0 && ct[3] == 0);
+
+    BitchatPacket tx_pkt, rx_pkt;
+    assert(bitchat_build_noise_encrypted(&alice, bob.peer_id, 1766500200000ULL, ct, ct_len, &tx_pkt));
+    size_t wlen = bitchat_packet_encode(&tx_pkt, true, wire, sizeof(wire));
+    assert(wlen > 0);
+    assert(bitchat_packet_decode(wire, wlen, &rx_pkt));
+    assert(rx_pkt.type == BITCHAT_TYPE_NOISE_ENCRYPTED);
+    assert(rx_pkt.has_recipient && memcmp(rx_pkt.recipient_id, bob.peer_id, 8) == 0);
+
+    assert(bc_noise_cipher_decrypt(
+        &b_rx, NULL, 0, rx_pkt.payload, rx_pkt.payload_len, dec_pt, sizeof(dec_pt), &dec_len));
+    char got_id[32], got_msg[128];
+    assert(bitchat_private_msg_decode(
+        dec_pt, dec_len, got_id, sizeof(got_id), got_msg, sizeof(got_msg)));
+    assert(strcmp(got_id, "msg-0001") == 0);
+    assert(strcmp(got_msg, dm1) == 0);
+
+    /* Replay of same ciphertext must be rejected */
+    assert(!bc_noise_cipher_decrypt(
+        &b_rx, NULL, 0, rx_pkt.payload, rx_pkt.payload_len, dec_pt, sizeof(dec_pt), &dec_len));
+
+    /* Bob -> Alice */
+    const char* dm2 = "Copy that, Alice!";
+    pt_len = bitchat_private_msg_encode("msg-0002", dm2, pt, sizeof(pt));
+    assert(bc_noise_cipher_encrypt(&b_tx, NULL, 0, pt, pt_len, ct, sizeof(ct), &ct_len));
+    assert(bc_noise_cipher_decrypt(&a_rx, NULL, 0, ct, ct_len, dec_pt, sizeof(dec_pt), &dec_len));
+    assert(bitchat_private_msg_decode(
+        dec_pt, dec_len, got_id, sizeof(got_id), got_msg, sizeof(got_msg)));
+    assert(strcmp(got_id, "msg-0002") == 0);
+    assert(strcmp(got_msg, dm2) == 0);
+
+    /* Wrong key / tampered ciphertext must be rejected */
+    ct[6] ^= 0x55;
+    assert(!bc_noise_cipher_decrypt(&a_rx, NULL, 0, ct, ct_len, dec_pt, sizeof(dec_pt), &dec_len));
+
+    printf("[PASS] test_noise_xx_and_private_dm (Noise_XX_25519_ChaChaPoly_SHA256 + TLV DM + replay/tamper)\n");
+}
+
 int main(void) {
     test_ed25519_rfc8032();
     test_bitchat_packets();
@@ -594,6 +873,10 @@ int main(void) {
     test_ble_adv_budget_and_uuids();
     test_stream_assembler();
     test_utf8_swedish_and_keyboard();
+    test_config_and_presets();
+    test_compressed_packets();
+    test_chacha20_poly1305_rfc8439();
+    test_noise_xx_and_private_dm();
     printf("ALL HOST TESTS PASSED.\n");
     return 0;
 }

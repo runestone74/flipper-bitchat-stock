@@ -36,7 +36,17 @@ extern "C" {
 #define BITCHAT_TYPE_ANNOUNCE   0x01
 #define BITCHAT_TYPE_MESSAGE    0x02
 #define BITCHAT_TYPE_LEAVE      0x03
-#define BITCHAT_TYPE_FRAGMENT   0x20
+#define BITCHAT_TYPE_NOISE_HANDSHAKE 0x10
+#define BITCHAT_TYPE_NOISE_ENCRYPTED 0x11
+#define BITCHAT_TYPE_FRAGMENT        0x20
+
+#define BITCHAT_NOISE_PAYLOAD_PRIVATE_MSG  0x01
+#define BITCHAT_NOISE_PAYLOAD_READ_RECEIPT 0x02
+#define BITCHAT_NOISE_PAYLOAD_DELIVERED    0x03
+
+#define BITCHAT_PM_TLV_MESSAGE_ID       0x00
+#define BITCHAT_PM_TLV_CONTENT          0x01
+#define BITCHAT_PM_TLV_EXTENDED_CONTENT 0x02
 
 #define BITCHAT_FLAG_HAS_RECIPIENT 0x01
 #define BITCHAT_FLAG_HAS_SIGNATURE 0x02
@@ -247,6 +257,92 @@ bool bitchat_clock_observe_peer_ts(
     uint32_t rtc_unix_sec,
     uint64_t peer_ts_ms,
     int64_t* io_offset_ms);
+
+
+/* Noise XX handshake & encrypted DM packet builders */
+bool bitchat_build_noise_handshake(
+    const BitchatIdentity* id,
+    const uint8_t recipient_id[BITCHAT_PEER_ID_SIZE],
+    uint64_t timestamp_ms,
+    const uint8_t* hs_payload,
+    size_t hs_len,
+    BitchatPacket* out_pkt);
+
+bool bitchat_build_noise_encrypted(
+    const BitchatIdentity* id,
+    const uint8_t recipient_id[BITCHAT_PEER_ID_SIZE],
+    uint64_t timestamp_ms,
+    const uint8_t* ciphertext,
+    size_t ciphertext_len,
+    BitchatPacket* out_pkt);
+
+/* NoisePayload (0x01) + PrivateMessagePacket TLV encode/decode */
+size_t bitchat_private_msg_encode(
+    const char* msg_id,
+    const char* content,
+    uint8_t* out,
+    size_t out_cap);
+
+bool bitchat_private_msg_decode(
+    const uint8_t* data,
+    size_t len,
+    char* out_msg_id,
+    size_t msg_id_cap,
+    char* out_content,
+    size_t content_cap);
+
+/* NoisePayload (0x03) delivered receipt encode */
+size_t bitchat_delivered_receipt_encode(
+    const char* msg_id,
+    uint8_t* out,
+    size_t out_cap);
+
+/* Alert modes & persistence helpers */
+typedef enum {
+    BitchatAlertAll = 0,
+    BitchatAlertVibeLed = 1,
+    BitchatAlertLedOnly = 2,
+    BitchatAlertOff = 3,
+    BitchatAlertModeCount = 4,
+} BitchatAlertMode;
+
+const char* bitchat_alert_mode_name(BitchatAlertMode mode);
+const char* bitchat_alert_mode_key(BitchatAlertMode mode);
+bool bitchat_alert_mode_parse(const char* s, BitchatAlertMode* out_mode);
+
+/* Custom quick presets from SD card */
+#define BITCHAT_MAX_PRESETS    16
+#define BITCHAT_MAX_PRESET_LEN 64
+
+typedef struct {
+    char items[BITCHAT_MAX_PRESETS][BITCHAT_MAX_PRESET_LEN + 1];
+    size_t count;
+} BitchatPresets;
+
+void bitchat_presets_init_defaults(BitchatPresets* p);
+bool bitchat_presets_add_line(BitchatPresets* p, const char* line, size_t line_len);
+bool bitchat_presets_parse_buffer(BitchatPresets* p, const char* text, size_t text_len);
+
+/* Backwards-compatible config.txt parser & formatter */
+typedef struct {
+    char nickname[BITCHAT_MAX_NICKNAME + 1];
+    uint8_t ed_seed[ED25519_SEED_SIZE];
+    bool has_ed_seed;
+    uint8_t noise_priv[X25519_KEY_SIZE];
+    bool has_noise_priv;
+    int64_t clock_offset_ms;
+    bool has_clock_offset;
+    BitchatAlertMode alert_mode;
+    BitchatPresets cfg_presets;
+} BitchatConfig;
+
+void bitchat_config_parse(const char* text, BitchatConfig* out);
+size_t bitchat_config_format(
+    const BitchatIdentity* id,
+    int64_t clock_offset_ms,
+    BitchatAlertMode alert_mode,
+    char* out,
+    size_t out_cap);
 
 #ifdef __cplusplus
 }

@@ -66,40 +66,107 @@ static void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
     state[7] += h;
 }
 
-void bc_sha256(const uint8_t* data, size_t len, uint8_t out[SHA256_DIGEST_SIZE]) {
-    uint32_t state[8] = {
-        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
-        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
-    };
-    uint8_t block[64];
+void bc_sha256_init(BcSha256Ctx* ctx) {
+    ctx->state[0] = 0x6a09e667U;
+    ctx->state[1] = 0xbb67ae85U;
+    ctx->state[2] = 0x3c6ef372U;
+    ctx->state[3] = 0xa54ff53aU;
+    ctx->state[4] = 0x510e527fU;
+    ctx->state[5] = 0x9b05688cU;
+    ctx->state[6] = 0x1f83d9abU;
+    ctx->state[7] = 0x5be0cd19U;
+    ctx->total_len = 0;
+    ctx->buf_len = 0;
+}
+
+void bc_sha256_update(BcSha256Ctx* ctx, const uint8_t* data, size_t len) {
+    if(!data || len == 0) return;
+    ctx->total_len += (uint64_t)len;
     size_t pos = 0;
+    if(ctx->buf_len > 0) {
+        size_t take = 64 - ctx->buf_len;
+        if(take > len) take = len;
+        memcpy(ctx->buf + ctx->buf_len, data, take);
+        ctx->buf_len += take;
+        pos += take;
+        if(ctx->buf_len == 64) {
+            sha256_transform(ctx->state, ctx->buf);
+            ctx->buf_len = 0;
+        }
+    }
     while(len - pos >= 64) {
-        sha256_transform(state, data + pos);
+        sha256_transform(ctx->state, data + pos);
         pos += 64;
     }
-    size_t rem = len - pos;
-    if(rem > 0) {
-        memcpy(block, data + pos, rem);
+    if(pos < len) {
+        ctx->buf_len = len - pos;
+        memcpy(ctx->buf, data + pos, ctx->buf_len);
     }
-    block[rem++] = 0x80;
+}
+
+void bc_sha256_final(BcSha256Ctx* ctx, uint8_t out[SHA256_DIGEST_SIZE]) {
+    size_t rem = ctx->buf_len;
+    ctx->buf[rem++] = 0x80;
     if(rem > 56) {
-        memset(block + rem, 0, 64 - rem);
-        sha256_transform(state, block);
+        memset(ctx->buf + rem, 0, 64 - rem);
+        sha256_transform(ctx->state, ctx->buf);
         rem = 0;
     }
-    memset(block + rem, 0, 56 - rem);
-    uint64_t bit_len = (uint64_t)len * 8U;
+    memset(ctx->buf + rem, 0, 56 - rem);
+    uint64_t bit_len = ctx->total_len * 8ULL;
     for(int i = 0; i < 8; i++) {
-        block[56 + i] = (uint8_t)(bit_len >> (56 - i * 8));
+        ctx->buf[56 + i] = (uint8_t)(bit_len >> (56 - i * 8));
     }
-    sha256_transform(state, block);
+    sha256_transform(ctx->state, ctx->buf);
 
     for(size_t i = 0; i < 8; i++) {
-        out[i * 4] = (uint8_t)(state[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(state[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(state[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)(state[i]);
+        out[i * 4] = (uint8_t)(ctx->state[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(ctx->state[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(ctx->state[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)(ctx->state[i]);
     }
+}
+
+void bc_sha256(const uint8_t* data, size_t len, uint8_t out[SHA256_DIGEST_SIZE]) {
+    BcSha256Ctx ctx;
+    bc_sha256_init(&ctx);
+    bc_sha256_update(&ctx, data, len);
+    bc_sha256_final(&ctx, out);
+}
+
+void bc_hmac_sha256(
+    const uint8_t* key,
+    size_t key_len,
+    const uint8_t* data,
+    size_t data_len,
+    uint8_t out[SHA256_DIGEST_SIZE]) {
+    uint8_t k_pad[64];
+    memset(k_pad, 0, sizeof(k_pad));
+    if(key_len > 64) {
+        bc_sha256(key, key_len, k_pad);
+    } else if(key && key_len > 0) {
+        memcpy(k_pad, key, key_len);
+    }
+
+    uint8_t pad[64];
+    for(size_t i = 0; i < 64; i++) pad[i] = k_pad[i] ^ 0x36U;
+
+    BcSha256Ctx ctx;
+    uint8_t inner[SHA256_DIGEST_SIZE];
+    bc_sha256_init(&ctx);
+    bc_sha256_update(&ctx, pad, 64);
+    if(data && data_len > 0) bc_sha256_update(&ctx, data, data_len);
+    bc_sha256_final(&ctx, inner);
+
+    for(size_t i = 0; i < 64; i++) pad[i] = k_pad[i] ^ 0x5cU;
+    bc_sha256_init(&ctx);
+    bc_sha256_update(&ctx, pad, 64);
+    bc_sha256_update(&ctx, inner, sizeof(inner));
+    bc_sha256_final(&ctx, out);
+
+    memset(k_pad, 0, sizeof(k_pad));
+    memset(pad, 0, sizeof(pad));
+    memset(inner, 0, sizeof(inner));
 }
 
 /* =========================================================================
@@ -407,16 +474,22 @@ static void pow2523(gf o, const gf i_in) {
     for(int a = 0; a < 16; a++) o[a] = c[a];
 }
 
-/* X25519 scalar multiplication with basepoint 9 */
-void bc_x25519_public_key(
-    uint8_t pub[X25519_KEY_SIZE],
-    const uint8_t secret[X25519_KEY_SIZE]) {
+/* X25519 scalar multiplication with arbitrary u-coordinate (RFC 7748) */
+bool bc_x25519_shared_secret(
+    uint8_t out[X25519_KEY_SIZE],
+    const uint8_t secret[X25519_KEY_SIZE],
+    const uint8_t peer_pub[X25519_KEY_SIZE]) {
     uint8_t z[32];
     memcpy(z, secret, 32);
     z[0] &= 248;
     z[31] = (uint8_t)((z[31] & 127) | 64);
 
-    gf x = {9};
+    uint8_t u_bytes[32];
+    memcpy(u_bytes, peer_pub, 32);
+    u_bytes[31] &= 127;
+
+    gf x;
+    unpack25519(x, u_bytes);
     gf a, b, c, d, e, f;
     for(int i = 0; i < 16; i++) {
         a[i] = 0;
@@ -454,7 +527,20 @@ void bc_x25519_public_key(
     }
     inv25519(c, c);
     gf_mul(a, a, c);
-    pack25519(pub, a);
+    pack25519(out, a);
+    memset(z, 0, sizeof(z));
+
+    uint8_t acc = 0;
+    for(size_t i = 0; i < X25519_KEY_SIZE; i++) acc |= out[i];
+    return acc != 0;
+}
+
+/* X25519 scalar multiplication with basepoint 9 */
+void bc_x25519_public_key(
+    uint8_t pub[X25519_KEY_SIZE],
+    const uint8_t secret[X25519_KEY_SIZE]) {
+    static const uint8_t basepoint[X25519_KEY_SIZE] = {9};
+    bc_x25519_shared_secret(pub, secret, basepoint);
 }
 
 /* Ed25519 point operations in extended homogeneous coordinates (X:Y:Z:T) */

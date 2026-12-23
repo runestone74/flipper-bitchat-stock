@@ -1,3 +1,9 @@
+v0.6:
+Added private 1-to-1 end-to-end encrypted DMs using Noise_XX_25519_ChaChaPoly_SHA256 with automatic handshakes and delivery receipts.
+Added decompression for compressed Bitchat packets (isCompressed / raw DEFLATE).
+Added incoming message alerts (All, Vibe+LED, LED only, Off) persisted in config.txt.
+Added custom quick preset messages loaded from /ext/apps_data/bitchat_stock/presets.txt (or preset= lines in config.txt).
+
 v0.5:
 Added UTF-8 rendering for Swedish and other Nordic letters in chat, nicknames and on-screen keyboard.
 Added host tests for UTF-8 handling.
