@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "bitchat_kbd.h"
+#include "bitchat_utf8.h"
 #include "bitchat_proto.h"
 #include "crypto/ed25519_compact.h"
 
@@ -451,6 +452,140 @@ static void test_stream_assembler(void) {
     printf("[PASS] test_stream_assembler (STM32WB 243+13, MTU=23 20B, 255+1B pad, timeout)\n");
 }
 
+/* =========================================================================
+ * 7. UTF-8 Swedish/Nordic Handling (Packets, Decode/Decompose, Truncate, Kbd)
+ * ========================================================================= */
+static void test_utf8_swedish_and_keyboard(void) {
+    /* 1. UTF-8 decode & decompose for Swedish åäöÅÄÖ and Nordic/Latin-1 */
+    const char* swe = "\xC3\xA5\xC3\xA4\xC3\xB6\xC3\x85\xC3\x84\xC3\x96"; /* åäöÅÄÖ */
+    const uint32_t expected_cp[6] = {0x00E5, 0x00E4, 0x00F6, 0x00C5, 0x00C4, 0x00D6};
+    const char expected_base[6] = {'a', 'a', 'o', 'A', 'A', 'O'};
+    const BitchatDiacritic expected_diac[6] = {
+        BitchatDiacriticRing,
+        BitchatDiacriticUmlaut,
+        BitchatDiacriticUmlaut,
+        BitchatDiacriticRing,
+        BitchatDiacriticUmlaut,
+        BitchatDiacriticUmlaut,
+    };
+    const bool expected_upper[6] = {false, false, false, true, true, true};
+
+    size_t pos = 0;
+    for(size_t i = 0; i < 6; i++) {
+        uint32_t cp = 0;
+        size_t n = bitchat_utf8_decode(swe + pos, &cp);
+        assert(n == 2);
+        assert(cp == expected_cp[i]);
+        BitchatGlyphDecomp d;
+        assert(bitchat_utf8_decompose(cp, &d));
+        assert(d.base == expected_base[i]);
+        assert(d.diacritic == expected_diac[i]);
+        assert(d.is_upper == expected_upper[i]);
+        pos += n;
+    }
+    assert(swe[pos] == '\0');
+
+    /* Invalid/overlong UTF-8 sequences must safely yield U+FFFD and advance 1 byte */
+    {
+        uint32_t cp = 0;
+        const char bad_overlong[] = "\xC0\xAF";
+        assert(bitchat_utf8_decode(bad_overlong, &cp) == 1 && cp == 0xFFFDu);
+        const char bad_trunc[] = "\xC3";
+        assert(bitchat_utf8_decode(bad_trunc, &cp) == 1 && cp == 0xFFFDu);
+        const char bad_cont[] = "\x80";
+        assert(bitchat_utf8_decode(bad_cont, &cp) == 1 && cp == 0xFFFDu);
+    }
+
+    /* 2. UTF-8 byte truncation never splits a 2-byte codepoint */
+    {
+        char out[16];
+        /* "Hej åäö" = 4 ASCII + 6 UTF-8 bytes = 10 bytes. Truncating at 5 bytes must stop at 4 ("Hej ")! */
+        const char* s = "Hej \xC3\xA5\xC3\xA4\xC3\xB6";
+        size_t w = bitchat_utf8_truncate_bytes(s, 5, out, sizeof(out));
+        assert(w == 4 && strcmp(out, "Hej ") == 0);
+        w = bitchat_utf8_truncate_bytes(s, 6, out, sizeof(out));
+        assert(w == 6 && strcmp(out, "Hej \xC3\xA5") == 0);
+        w = bitchat_utf8_truncate_bytes(s, 7, out, sizeof(out));
+        assert(w == 6 && strcmp(out, "Hej \xC3\xA5") == 0);
+    }
+
+    /* 3. Sanitize preserves valid UTF-8 and replaces control chars */
+    {
+        char msg[] = "Hall\xC3\xA5\n\x07v\xC3\xA4rlden!";
+        bitchat_utf8_sanitize_inplace(msg);
+        assert(strcmp(msg, "Hall\xC3\xA5  v\xC3\xA4rlden!") == 0);
+    }
+
+    /* 4. End-to-end Bitchat MESSAGE & ANNOUNCE packet encode/decode/sign/verify with UTF-8 åäöÅÄÖ */
+    {
+        uint8_t seed[32], noise_priv[32];
+        for(int i = 0; i < 32; i++) {
+            seed[i] = (uint8_t)(0x31 + i);
+            noise_priv[i] = (uint8_t)(0x71 + i);
+        }
+        BitchatIdentity id;
+        bitchat_identity_init(&id, seed, noise_priv, "Bj\xC3\xB6rn"); /* Björn */
+        assert(strcmp(id.nickname, "Bj\xC3\xB6rn") == 0);
+
+        BitchatPacket ann_pkt;
+        assert(bitchat_build_announce(&id, 1766500100000ULL, &ann_pkt));
+        uint8_t wire[512];
+        size_t wlen = bitchat_packet_encode(&ann_pkt, true, wire, sizeof(wire));
+        assert(wlen == 256);
+        BitchatPacket ann_dec;
+        assert(bitchat_packet_decode(wire, wlen, &ann_dec));
+        assert(bitchat_packet_verify(&ann_dec, id.ed_pub));
+        BitchatAnnounce ann;
+        assert(bitchat_announce_decode(ann_dec.payload, ann_dec.payload_len, &ann));
+        assert(strcmp(ann.nickname, "Bj\xC3\xB6rn") == 0);
+
+        const char* utf8_msg = "Hej \xC3\xA5\xC3\xA4\xC3\xB6 \xC3\x85\xC3\x84\xC3\x96!";
+        BitchatPacket msg_pkt;
+        assert(bitchat_build_message(&id, 1766500100500ULL, utf8_msg, &msg_pkt));
+        wlen = bitchat_packet_encode(&msg_pkt, true, wire, sizeof(wire));
+        assert(wlen == 256);
+        BitchatPacket msg_dec;
+        assert(bitchat_packet_decode(wire, wlen, &msg_dec));
+        assert(bitchat_packet_verify(&msg_dec, id.ed_pub));
+        assert(msg_dec.payload_len == strlen(utf8_msg));
+        assert(memcmp(msg_dec.payload, utf8_msg, msg_dec.payload_len) == 0);
+    }
+
+    /* 5. External UART keyboard UTF-8 input & whole-codepoint UTF-8 backspace */
+    {
+        BitchatKbdState kbd;
+        bitchat_kbd_init(&kbd);
+        char submitted[BITCHAT_KBD_MAX_LEN + 1];
+
+        /* Type "åäö" over UART (6 bytes) */
+        const uint8_t seq[] = {0xC3, 0xA5, 0xC3, 0xA4, 0xC3, 0xB6};
+        assert(bitchat_kbd_feed_uart(&kbd, seq[0], submitted, sizeof(submitted)) == BitchatKbdEventNone);
+        assert(bitchat_kbd_feed_uart(&kbd, seq[1], submitted, sizeof(submitted)) == BitchatKbdEventChanged);
+        assert(kbd.len == 2);
+        assert(bitchat_kbd_feed_uart(&kbd, seq[2], submitted, sizeof(submitted)) == BitchatKbdEventNone);
+        assert(bitchat_kbd_feed_uart(&kbd, seq[3], submitted, sizeof(submitted)) == BitchatKbdEventChanged);
+        assert(kbd.len == 4);
+        assert(bitchat_kbd_feed_uart(&kbd, seq[4], submitted, sizeof(submitted)) == BitchatKbdEventNone);
+        assert(bitchat_kbd_feed_uart(&kbd, seq[5], submitted, sizeof(submitted)) == BitchatKbdEventChanged);
+        assert(kbd.len == 6);
+        assert(strcmp(kbd.buf, "\xC3\xA5\xC3\xA4\xC3\xB6") == 0);
+
+        /* Single backspace deletes full 2-byte 'ö', leaving "åä" (4 bytes) */
+        assert(bitchat_kbd_feed_uart(&kbd, 0x7F, submitted, sizeof(submitted)) == BitchatKbdEventChanged);
+        assert(kbd.len == 4);
+        assert(strcmp(kbd.buf, "\xC3\xA5\xC3\xA4") == 0);
+
+        /* Append 'Ö' (0xC3 0x96) and submit */
+        assert(bitchat_kbd_feed_uart(&kbd, 0xC3, submitted, sizeof(submitted)) == BitchatKbdEventNone);
+        assert(bitchat_kbd_feed_uart(&kbd, 0x96, submitted, sizeof(submitted)) == BitchatKbdEventChanged);
+        assert(bitchat_kbd_feed_uart(&kbd, '\r', submitted, sizeof(submitted)) == BitchatKbdEventSubmit);
+        assert(strcmp(submitted, "\xC3\xA5\xC3\xA4\xC3\x96") == 0);
+        assert(kbd.len == 0);
+    }
+
+    printf("[PASS] test_utf8_swedish_and_keyboard (UTF-8 decode/decompose/truncate/packets/UART kbd)\n");
+}
+
 int main(void) {
     test_ed25519_rfc8032();
     test_bitchat_packets();
@@ -458,6 +593,7 @@ int main(void) {
     test_external_keyboard();
     test_ble_adv_budget_and_uuids();
     test_stream_assembler();
+    test_utf8_swedish_and_keyboard();
     printf("ALL HOST TESTS PASSED.\n");
     return 0;
 }

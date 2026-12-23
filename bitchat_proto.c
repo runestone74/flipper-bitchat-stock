@@ -1,4 +1,5 @@
 #include "bitchat_proto.h"
+#include "bitchat_utf8.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -55,10 +56,7 @@ void bitchat_identity_init(
     bitchat_peer_id_from_noise_pub(id->noise_pub, id->peer_id);
 
     const char* nick = (nickname && nickname[0] != '\0') ? nickname : "flipper";
-    size_t nlen = strlen(nick);
-    if(nlen > BITCHAT_MAX_NICKNAME) nlen = BITCHAT_MAX_NICKNAME;
-    memcpy(id->nickname, nick, nlen);
-    id->nickname[nlen] = '\0';
+    bitchat_utf8_truncate_bytes(nick, BITCHAT_MAX_NICKNAME, id->nickname, sizeof(id->nickname));
 }
 
 /* =========================================================================
@@ -389,9 +387,12 @@ bool bitchat_announce_decode(
         if(pos + l > len) return false;
 
         if(t == BITCHAT_TLV_NICKNAME && l > 0) {
-            size_t copy = (l > BITCHAT_MAX_NICKNAME) ? BITCHAT_MAX_NICKNAME : l;
-            memcpy(out_ann->nickname, data + pos, copy);
-            out_ann->nickname[copy] = '\0';
+            char raw_nick[256];
+            memcpy(raw_nick, data + pos, l);
+            raw_nick[l] = '\0';
+            bitchat_utf8_truncate_bytes(
+                raw_nick, BITCHAT_MAX_NICKNAME, out_ann->nickname, sizeof(out_ann->nickname));
+            bitchat_utf8_sanitize_inplace(out_ann->nickname);
             got_nick = true;
         } else if(t == BITCHAT_TLV_NOISE_PUB && l == X25519_KEY_SIZE) {
             memcpy(out_ann->noise_pub, data + pos, X25519_KEY_SIZE);

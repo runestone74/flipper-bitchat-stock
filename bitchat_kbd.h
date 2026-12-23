@@ -41,6 +41,9 @@ typedef struct {
     char buf[BITCHAT_KBD_MAX_LEN + 1];
     size_t len;
     BitchatEscState esc_state;
+    uint8_t utf8_buf[4];
+    uint8_t utf8_len;
+    uint8_t utf8_expected;
 } BitchatKbdState;
 
 void bitchat_kbd_init(BitchatKbdState* st);
@@ -54,7 +57,7 @@ BitchatKbdEvent bitchat_kbd_feed_cardkb(
     char* out_submit,
     size_t out_submit_cap);
 
-/* Feed a single raw byte from GPIO UART (115200 8N1 ASCII / VT100 arrows).
+/* Feed a single raw byte from GPIO UART (115200 8N1 UTF-8 / VT100 arrows).
  * If event == BitchatKbdEventSubmit, the submitted text is copied into out_submit (if non-NULL). */
 BitchatKbdEvent bitchat_kbd_feed_uart(
     BitchatKbdState* st,

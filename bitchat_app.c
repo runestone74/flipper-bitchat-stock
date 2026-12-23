@@ -23,6 +23,7 @@
 #include "bitchat_ble.h"
 #include "bitchat_kbd.h"
 #include "bitchat_proto.h"
+#include "bitchat_utf8.h"
 
 #define TAG "BitchatStock"
 
@@ -505,13 +506,16 @@ static void worker_handle_nonfrag_packet(BitchatApp* app, const BitchatPacket* p
         }
 
         char text[MAX_MSG_TEXT + 1];
-        size_t copy = (pkt->payload_len < MAX_MSG_TEXT) ? pkt->payload_len : MAX_MSG_TEXT;
-        memcpy(text, pkt->payload, copy);
-        text[copy] = '\0';
-        /* Replace non-printable control bytes for clean 128x64 display */
-        for(size_t i = 0; i < copy; i++) {
-            if((uint8_t)text[i] < 0x20 || (uint8_t)text[i] == 0x7F) text[i] = ' ';
+        size_t raw_copy = (pkt->payload_len < MAX_MSG_TEXT) ? pkt->payload_len : MAX_MSG_TEXT;
+        /* Avoid splitting a multi-byte UTF-8 sequence if payload_len > MAX_MSG_TEXT */
+        if(pkt->payload_len > MAX_MSG_TEXT) {
+            while(raw_copy > 0 && ((pkt->payload[raw_copy] & 0xC0u) == 0x80u)) {
+                raw_copy--;
+            }
         }
+        memcpy(text, pkt->payload, raw_copy);
+        text[raw_copy] = '\0';
+        bitchat_utf8_sanitize_inplace(text);
 
         chat_push_msg(app, sender_name, text, false, false);
         notification_message(app->notifications, &sequence_blink_blue_100);
@@ -827,6 +831,227 @@ static void on_bt_status_changed(BtStatus status, void* context) {
  * 128x64 GUI Drawing & Input
  * ========================================================================= */
 
+/* =========================================================================
+ * UTF-8 Diacritic Rendering for Flipper Stock FontSecondary
+ *
+ * Flipper's FontSecondary (u8g2_font_haxrcorp4089_tr) is restricted to
+ * ASCII 0x20..0x7E. We draw ASCII glyphs natively with canvas_draw_glyph()
+ * and overlay crisp 1-2 px diacritics (ring, umlaut, acute, slash, etc.)
+ * above/across the base letter so Swedish/Nordic/Latin-1 text renders
+ * cleanly on the 128x64 monochrome LCD.
+ * ========================================================================= */
+
+static inline void draw_dot_clipped(Canvas* canvas, int32_t x, int32_t y, int32_t min_y) {
+    if(x >= 0 && x < 128 && y >= min_y && y < 64) {
+        canvas_draw_dot(canvas, x, y);
+    }
+}
+
+static void bitchat_draw_diacritic(
+    Canvas* canvas,
+    int32_t x,
+    int32_t y,
+    int32_t w,
+    BitchatDiacritic d,
+    bool is_upper,
+    int32_t min_y) {
+    if(d == BitchatDiacriticNone) return;
+
+    /* FontSecondary ink height: uppercase ~7px (y-6..y), lowercase ~5px (y-4..y). */
+    int32_t top_y = is_upper ? (y - 6) : (y - 4);
+    int32_t cx = x + ((w > 1) ? ((w - 1) / 2) : 0);
+
+    switch(d) {
+    case BitchatDiacriticUmlaut: {
+        int32_t dy = top_y - 2;
+        if(w >= 5) {
+            draw_dot_clipped(canvas, cx - 1, dy, min_y);
+            draw_dot_clipped(canvas, cx + 1, dy, min_y);
+        } else {
+            draw_dot_clipped(canvas, x, dy, min_y);
+            draw_dot_clipped(canvas, x + 2, dy, min_y);
+        }
+        break;
+    }
+    case BitchatDiacriticRing: {
+        if(!is_upper) {
+            /* Crisp 3x3 diamond ring above lowercase 'a' (y-8..y-6, 1px gap at y-5) */
+            draw_dot_clipped(canvas, cx, top_y - 4, min_y);
+            draw_dot_clipped(canvas, cx - 1, top_y - 3, min_y);
+            draw_dot_clipped(canvas, cx + 1, top_y - 3, min_y);
+            draw_dot_clipped(canvas, cx, top_y - 2, min_y);
+        } else {
+            /* Compact 3x2 ring above uppercase 'A' (y-9..y-8, 1px gap at y-7) */
+            draw_dot_clipped(canvas, cx, top_y - 3, min_y);
+            draw_dot_clipped(canvas, cx - 1, top_y - 2, min_y);
+            draw_dot_clipped(canvas, cx + 1, top_y - 2, min_y);
+            if(top_y - 3 < min_y) {
+                /* Tight vertical space (e.g. compose bar): ensure ring center is visible */
+                draw_dot_clipped(canvas, cx, top_y - 2, min_y);
+            }
+        }
+        break;
+    }
+    case BitchatDiacriticAcute:
+        draw_dot_clipped(canvas, cx, top_y - 2, min_y);
+        draw_dot_clipped(canvas, cx + 1, top_y - 3, min_y);
+        break;
+    case BitchatDiacriticGrave:
+        draw_dot_clipped(canvas, cx, top_y - 2, min_y);
+        draw_dot_clipped(canvas, cx - 1, top_y - 3, min_y);
+        break;
+    case BitchatDiacriticCircumflex:
+        draw_dot_clipped(canvas, cx - 1, top_y - 2, min_y);
+        draw_dot_clipped(canvas, cx, top_y - 3, min_y);
+        draw_dot_clipped(canvas, cx + 1, top_y - 2, min_y);
+        break;
+    case BitchatDiacriticTilde:
+        draw_dot_clipped(canvas, cx - 1, top_y - 2, min_y);
+        draw_dot_clipped(canvas, cx, top_y - 3, min_y);
+        draw_dot_clipped(canvas, cx + 1, top_y - 2, min_y);
+        draw_dot_clipped(canvas, cx + 2, top_y - 3, min_y);
+        break;
+    case BitchatDiacriticSlash: {
+        int32_t x1 = x + ((w >= 2) ? (w - 2) : 0);
+        if(top_y >= min_y) {
+            canvas_draw_line(canvas, x, y, x1, top_y);
+        }
+        break;
+    }
+    case BitchatDiacriticCedilla:
+        draw_dot_clipped(canvas, cx, y + 1, min_y);
+        draw_dot_clipped(canvas, cx - 1, y + 2, min_y);
+        break;
+    default:
+        break;
+    }
+}
+
+static int32_t bitchat_utf8_cp_width(Canvas* canvas, uint32_t cp) {
+    BitchatGlyphDecomp d;
+    if(bitchat_utf8_decompose(cp, &d)) {
+        if(d.multi) {
+            int32_t sum = 0;
+            for(const char* p = d.multi; *p; p++) {
+                sum += (int32_t)canvas_glyph_width(canvas, (uint16_t)(uint8_t)*p);
+            }
+            return sum;
+        }
+        return (int32_t)canvas_glyph_width(canvas, (uint16_t)(uint8_t)d.base);
+    }
+    return (int32_t)canvas_glyph_width(canvas, (uint16_t)'?');
+}
+
+static int32_t bitchat_draw_utf8_cp(
+    Canvas* canvas,
+    int32_t x,
+    int32_t y,
+    int32_t min_y,
+    uint32_t cp) {
+    BitchatGlyphDecomp d;
+    if(bitchat_utf8_decompose(cp, &d)) {
+        if(d.multi) {
+            int32_t adv = 0;
+            for(const char* p = d.multi; *p; p++) {
+                uint16_t ch = (uint16_t)(uint8_t)*p;
+                canvas_draw_glyph(canvas, x + adv, y, ch);
+                adv += (int32_t)canvas_glyph_width(canvas, ch);
+            }
+            return adv;
+        }
+        uint16_t ch = (uint16_t)(uint8_t)d.base;
+        int32_t w = (int32_t)canvas_glyph_width(canvas, ch);
+        canvas_draw_glyph(canvas, x, y, ch);
+        if(d.diacritic != BitchatDiacriticNone) {
+            bitchat_draw_diacritic(canvas, x, y, w, d.diacritic, d.is_upper, min_y);
+        }
+        return w;
+    }
+    int32_t w = (int32_t)canvas_glyph_width(canvas, (uint16_t)'?');
+    canvas_draw_glyph(canvas, x, y, (uint16_t)'?');
+    return w;
+}
+
+static int32_t bitchat_utf8_str_width(Canvas* canvas, const char* s) {
+    int32_t total = 0;
+    size_t pos = 0;
+    while(s && s[pos] != '\0') {
+        uint32_t cp = 0;
+        size_t clen = bitchat_utf8_decode(s + pos, &cp);
+        if(clen == 0) break;
+        total += bitchat_utf8_cp_width(canvas, cp);
+        pos += clen;
+    }
+    return total;
+}
+
+/* Draw UTF-8 string clipped to max_w pixels, appending '.' if truncated (never splitting UTF-8). */
+static void bitchat_draw_utf8_str_clipped(
+    Canvas* canvas,
+    int32_t x,
+    int32_t y,
+    int32_t max_w,
+    int32_t min_y,
+    const char* s) {
+    if(!s) return;
+    int32_t total_w = bitchat_utf8_str_width(canvas, s);
+    int32_t dot_w = (int32_t)canvas_glyph_width(canvas, (uint16_t)'.');
+    bool need_clip = (total_w > max_w);
+    int32_t limit_w = need_clip ? (max_w - dot_w) : max_w;
+
+    int32_t cur_x = x;
+    size_t pos = 0;
+    while(s[pos] != '\0') {
+        uint32_t cp = 0;
+        size_t clen = bitchat_utf8_decode(s + pos, &cp);
+        if(clen == 0) break;
+        int32_t cw = bitchat_utf8_cp_width(canvas, cp);
+        if((cur_x - x) + cw > limit_w) {
+            if(need_clip) {
+                canvas_draw_glyph(canvas, cur_x, y, (uint16_t)'.');
+            }
+            return;
+        }
+        cur_x += bitchat_draw_utf8_cp(canvas, cur_x, y, min_y, cp);
+        pos += clen;
+    }
+}
+
+/* Draw ">{tail}_" showing the longest UTF-8 suffix of compose that fits in max_w pixels. */
+static void bitchat_draw_utf8_compose(
+    Canvas* canvas,
+    int32_t x,
+    int32_t y,
+    int32_t max_w,
+    int32_t min_y,
+    const char* compose) {
+    int32_t w_gt = (int32_t)canvas_glyph_width(canvas, (uint16_t)'>');
+    int32_t w_cur = (int32_t)canvas_glyph_width(canvas, (uint16_t)'_');
+    int32_t avail = max_w - w_gt - w_cur;
+    if(avail < 0) avail = 0;
+
+    const char* vis = compose;
+    while(*vis != '\0' && bitchat_utf8_str_width(canvas, vis) > avail) {
+        uint32_t cp = 0;
+        size_t clen = bitchat_utf8_decode(vis, &cp);
+        if(clen == 0) break;
+        vis += clen;
+    }
+
+    int32_t cur_x = x;
+    canvas_draw_glyph(canvas, cur_x, y, (uint16_t)'>');
+    cur_x += w_gt;
+    size_t pos = 0;
+    while(vis[pos] != '\0') {
+        uint32_t cp = 0;
+        size_t clen = bitchat_utf8_decode(vis + pos, &cp);
+        if(clen == 0) break;
+        cur_x += bitchat_draw_utf8_cp(canvas, cur_x, y, min_y, cp);
+        pos += clen;
+    }
+    canvas_draw_glyph(canvas, cur_x, y, (uint16_t)'_');
+}
+
 static void chat_draw_cb(Canvas* canvas, void* model) {
     const ChatViewModel* m = (const ChatViewModel*)model;
     canvas_clear(canvas);
@@ -857,7 +1082,7 @@ static void chat_draw_cb(Canvas* canvas, void* model) {
         m->clock_synced ? "CLK" : "RTC");
     canvas_draw_str(canvas, 2, 9, hdr);
 
-    /* Message area (y=12..52) */
+    /* Message area (y=11..52) */
     canvas_set_color(canvas, ColorBlack);
     if(m->msg_count == 0) {
         if(m->bt_status == BtStatusOff) {
@@ -870,23 +1095,18 @@ static void chat_draw_cb(Canvas* canvas, void* model) {
             canvas_draw_str(canvas, 2, 46, "OK: send  Hold OK: menu");
         }
     } else {
-        /* Render newest-at-bottom up to 4 lines (each 10 px) */
+        /* Render newest-at-bottom up to 4 lines (each 10 px, baseline y=50,40,30,20) */
         size_t end_idx = (m->msg_count > m->scroll_offset) ? (m->msg_count - m->scroll_offset) : 0;
         int y = 50;
         for(size_t k = 0; k < 4 && end_idx > 0 && y >= 19; k++) {
             const ChatEntry* e = &m->msgs[end_idx - 1];
-            char line[64];
+            char line[96];
             if(e->is_system) {
                 snprintf(line, sizeof(line), "* %s", e->text);
             } else {
                 snprintf(line, sizeof(line), "%s: %s", e->sender, e->text);
             }
-            /* Clip to ~24 chars for 128px FontSecondary */
-            if(strlen(line) > 25) {
-                line[24] = '.';
-                line[25] = '\0';
-            }
-            canvas_draw_str(canvas, 1, y, line);
+            bitchat_draw_utf8_str_clipped(canvas, 1, y, 126, 11, line);
             y -= 10;
             end_idx--;
         }
@@ -895,19 +1115,11 @@ static void chat_draw_cb(Canvas* canvas, void* model) {
     /* Bottom compose / preset bar (y=53..63) */
     canvas_draw_line(canvas, 0, 53, 127, 53);
     if(m->compose[0] != '\0') {
-        size_t clen = strlen(m->compose);
-        const char* vis = (clen > 21) ? (m->compose + clen - 21) : m->compose;
-        char bar[32];
-        snprintf(bar, sizeof(bar), ">%.21s_", vis);
-        canvas_draw_str(canvas, 1, 62, bar);
+        bitchat_draw_utf8_compose(canvas, 1, 62, 126, 54, m->compose);
     } else {
-        char bar[36];
+        char bar[48];
         snprintf(bar, sizeof(bar), "<%s>", k_presets[m->preset_idx]);
-        if(strlen(bar) > 24) {
-            bar[23] = '>';
-            bar[24] = '\0';
-        }
-        canvas_draw_str(canvas, 1, 62, bar);
+        bitchat_draw_utf8_str_clipped(canvas, 1, 62, 126, 54, bar);
     }
 }
 
