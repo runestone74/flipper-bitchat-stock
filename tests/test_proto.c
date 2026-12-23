@@ -1,0 +1,307 @@
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bitchat_kbd.h"
+#include "bitchat_proto.h"
+#include "crypto/ed25519_compact.h"
+
+static void hex_to_bytes(const char* hex, uint8_t* out, size_t out_len) {
+    for(size_t i = 0; i < out_len; i++) {
+        unsigned int v = 0;
+        assert(sscanf(hex + i * 2, "%2x", &v) == 1);
+        out[i] = (uint8_t)v;
+    }
+}
+
+/* =========================================================================
+ * 1. RFC 8032 Section 7.1 Ed25519 Test Vectors (Vectors 1, 2, 3) + X25519
+ * ========================================================================= */
+static void test_ed25519_rfc8032(void) {
+    /* Vector 1: empty message */
+    {
+        uint8_t seed[32], exp_pub[32], exp_sig[64], pub[32], sig[64];
+        hex_to_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", seed, 32);
+        hex_to_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", exp_pub, 32);
+        hex_to_bytes(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            exp_sig,
+            64);
+        bc_ed25519_public_key(pub, seed);
+        assert(memcmp(pub, exp_pub, 32) == 0);
+        bc_ed25519_sign(sig, (const uint8_t*)"", 0, seed, pub);
+        assert(memcmp(sig, exp_sig, 64) == 0);
+        assert(bc_ed25519_verify(sig, (const uint8_t*)"", 0, pub));
+        sig[0] ^= 0x01;
+        assert(!bc_ed25519_verify(sig, (const uint8_t*)"", 0, pub));
+    }
+
+    /* Vector 2: 1-byte message 0x72 */
+    {
+        uint8_t seed[32], exp_pub[32], exp_sig[64], pub[32], sig[64];
+        uint8_t msg[1] = {0x72};
+        hex_to_bytes("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", seed, 32);
+        hex_to_bytes("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", exp_pub, 32);
+        hex_to_bytes(
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+            "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+            exp_sig,
+            64);
+        bc_ed25519_public_key(pub, seed);
+        assert(memcmp(pub, exp_pub, 32) == 0);
+        bc_ed25519_sign(sig, msg, 1, seed, pub);
+        assert(memcmp(sig, exp_sig, 64) == 0);
+        assert(bc_ed25519_verify(sig, msg, 1, pub));
+    }
+
+    /* Vector 3: 2-byte message 0xaf82 */
+    {
+        uint8_t seed[32], exp_pub[32], exp_sig[64], pub[32], sig[64];
+        uint8_t msg[2] = {0xaf, 0x82};
+        hex_to_bytes("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", seed, 32);
+        hex_to_bytes("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", exp_pub, 32);
+        hex_to_bytes(
+            "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+            "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+            exp_sig,
+            64);
+        bc_ed25519_public_key(pub, seed);
+        assert(memcmp(pub, exp_pub, 32) == 0);
+        bc_ed25519_sign(sig, msg, 2, seed, pub);
+        assert(memcmp(sig, exp_sig, 64) == 0);
+        assert(bc_ed25519_verify(sig, msg, 2, pub));
+    }
+
+    /* X25519 RFC 7748 Section 6.1 Alice public key check */
+    {
+        uint8_t priv[32], pub[32], exp_pub[32];
+        hex_to_bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", priv, 32);
+        hex_to_bytes("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", exp_pub, 32);
+        bc_x25519_public_key(pub, priv);
+        assert(memcmp(pub, exp_pub, 32) == 0);
+    }
+
+    printf("[PASS] test_ed25519_rfc8032 (+ X25519 RFC 7748)\n");
+}
+
+/* =========================================================================
+ * 2. Bitchat v1 Packet, ANNOUNCE TLV, MESSAGE, LEAVE, Signature & Padding
+ * ========================================================================= */
+static void test_bitchat_packets(void) {
+    uint8_t seed[32], noise_priv[32];
+    for(int i = 0; i < 32; i++) {
+        seed[i] = (uint8_t)(i + 1);
+        noise_priv[i] = (uint8_t)(0xA0 + i);
+    }
+    BitchatIdentity id;
+    bitchat_identity_init(&id, seed, noise_priv, "flipper");
+
+    uint64_t ts = 1766473600000ULL;
+
+    /* ANNOUNCE roundtrip + signature + TTL invariance */
+    BitchatPacket ann_pkt;
+    assert(bitchat_build_announce(&id, ts, &ann_pkt));
+    assert(ann_pkt.has_signature);
+    assert(bitchat_packet_verify(&ann_pkt, id.ed_pub));
+
+    /* Decrementing TTL (as a relay does) must still verify! */
+    ann_pkt.ttl = 3;
+    assert(bitchat_packet_verify(&ann_pkt, id.ed_pub));
+
+    /* Wire encode both unpadded and PKCS#7 padded, decode both */
+    uint8_t wire[BITCHAT_MAX_PACKET_WIRE];
+    size_t wlen = bitchat_packet_encode(&ann_pkt, false, wire, sizeof(wire));
+    assert(wlen > 0 && wlen < 244);
+
+    BitchatPacket dec;
+    assert(bitchat_packet_decode(wire, wlen, &dec));
+    assert(dec.type == BITCHAT_TYPE_ANNOUNCE);
+    assert(dec.ttl == 3);
+    assert(dec.timestamp_ms == ts);
+    assert(memcmp(dec.sender_id, id.peer_id, BITCHAT_PEER_ID_SIZE) == 0);
+    assert(bitchat_packet_verify(&dec, id.ed_pub));
+
+    BitchatAnnounce ann;
+    assert(bitchat_announce_decode(dec.payload, dec.payload_len, &ann));
+    assert(strcmp(ann.nickname, "flipper") == 0);
+    assert(memcmp(ann.noise_pub, id.noise_pub, 32) == 0);
+    assert(memcmp(ann.sign_pub, id.ed_pub, 32) == 0);
+
+    /* Padded wire decode */
+    uint8_t pwire[BITCHAT_MAX_PACKET_WIRE];
+    size_t pwlen = bitchat_packet_encode(&ann_pkt, true, pwire, sizeof(pwire));
+    assert(pwlen == 256);
+    assert(bitchat_packet_decode(pwire, pwlen, &dec));
+    assert(bitchat_packet_verify(&dec, id.ed_pub));
+
+    /* MESSAGE roundtrip + tamper detection */
+    BitchatPacket msg_pkt;
+    assert(bitchat_build_message(&id, ts + 1000, "Hello from Flipper!", &msg_pkt));
+    wlen = bitchat_packet_encode(&msg_pkt, false, wire, sizeof(wire));
+    assert(wlen > 0);
+    assert(bitchat_packet_decode(wire, wlen, &dec));
+    assert(dec.type == BITCHAT_TYPE_MESSAGE);
+    assert(dec.payload_len == strlen("Hello from Flipper!"));
+    assert(memcmp(dec.payload, "Hello from Flipper!", dec.payload_len) == 0);
+    assert(bitchat_packet_verify(&dec, id.ed_pub));
+
+    /* Tamper payload -> verify must fail */
+    dec.payload[0] ^= 0x01;
+    assert(!bitchat_packet_verify(&dec, id.ed_pub));
+
+    /* LEAVE roundtrip */
+    BitchatPacket leave_pkt;
+    assert(bitchat_build_leave(&id, ts + 2000, &leave_pkt));
+    wlen = bitchat_packet_encode(&leave_pkt, false, wire, sizeof(wire));
+    assert(wlen > 0);
+    assert(bitchat_packet_decode(wire, wlen, &dec));
+    assert(dec.type == BITCHAT_TYPE_LEAVE);
+    assert(dec.payload_len == 0);
+    assert(bitchat_packet_verify(&dec, id.ed_pub));
+
+    printf("[PASS] test_bitchat_packets\n");
+}
+
+/* =========================================================================
+ * 3. Deduplication & Fragmentation / Reassembly & Clock Sync
+ * ========================================================================= */
+typedef struct {
+    BitchatFragTable* tbl;
+    uint64_t now_ms;
+    uint8_t reassembled[BITCHAT_MAX_PACKET_WIRE];
+    size_t reassembled_len;
+    bool completed;
+    int frag_count;
+} FragTestCtx;
+
+static bool on_frag_emit(const uint8_t* wire, size_t wire_len, void* ctx) {
+    FragTestCtx* fc = (FragTestCtx*)ctx;
+    assert(wire_len <= 100);
+    BitchatPacket fp;
+    assert(bitchat_packet_decode(wire, wire_len, &fp));
+    assert(fp.type == BITCHAT_TYPE_FRAGMENT);
+    fc->frag_count++;
+    if(bitchat_frag_feed(
+           fc->tbl, &fp, fc->now_ms, fc->reassembled, sizeof(fc->reassembled), &fc->reassembled_len)) {
+        fc->completed = true;
+    }
+    return true;
+}
+
+static void test_dedup_frag_clock(void) {
+    uint8_t seed[32] = {7}, noise[32] = {9};
+    BitchatIdentity id;
+    bitchat_identity_init(&id, seed, noise, "node1");
+
+    /* Dedup */
+    BitchatDedup dd;
+    bitchat_dedup_init(&dd);
+    BitchatPacket p1, p2;
+    assert(bitchat_build_message(&id, 1766473600000ULL, "msg one", &p1));
+    assert(bitchat_build_message(&id, 1766473600001ULL, "msg two", &p2));
+    assert(bitchat_dedup_check_and_add(&dd, &p1) == true);
+    assert(bitchat_dedup_check_and_add(&dd, &p1) == false);
+    assert(bitchat_dedup_check_and_add(&dd, &p2) == true);
+
+    /* Fragmentation & reassembly */
+    char long_text[260];
+    memset(long_text, 'A', 259);
+    long_text[259] = '\0';
+    BitchatPacket big_pkt;
+    assert(bitchat_build_message(&id, 1766473605000ULL, long_text, &big_pkt));
+
+    uint8_t big_wire[BITCHAT_MAX_PACKET_WIRE];
+    size_t big_len = bitchat_packet_encode(&big_pkt, false, big_wire, sizeof(big_wire));
+    assert(big_len > 300);
+
+    BitchatFragTable ft;
+    bitchat_frag_init(&ft);
+    FragTestCtx fc = {.tbl = &ft, .now_ms = 1766473605000ULL};
+    uint8_t fid[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    assert(bitchat_frag_split(
+        id.peer_id, BITCHAT_TYPE_MESSAGE, 1766473605000ULL, fid, big_wire, big_len, 100, on_frag_emit, &fc));
+    assert(fc.frag_count >= 5);
+    assert(fc.completed);
+    assert(fc.reassembled_len == big_len);
+    assert(memcmp(fc.reassembled, big_wire, big_len) == 0);
+
+    BitchatPacket re_dec;
+    assert(bitchat_packet_decode(fc.reassembled, fc.reassembled_len, &re_dec));
+    assert(bitchat_packet_verify(&re_dec, id.ed_pub));
+
+    /* Clock sync */
+    int64_t offset = 0;
+    uint32_t unset_rtc = 1000; /* 1970 */
+    assert(bitchat_clock_observe_peer_ts(unset_rtc, 1766473600000ULL, &offset));
+    assert(bitchat_clock_now_ms(unset_rtc, offset) == 1766473600000ULL);
+    assert(!bitchat_clock_observe_peer_ts(unset_rtc, 1766473605000ULL, &offset));
+
+    printf("[PASS] test_dedup_frag_clock\n");
+}
+
+/* =========================================================================
+ * 4. External Keyboard Handler (I2C CardKB + GPIO UART)
+ * ========================================================================= */
+static void test_external_keyboard(void) {
+    BitchatKbdState kb;
+    bitchat_kbd_init(&kb);
+    char out[BITCHAT_KBD_MAX_LEN + 1];
+
+    /* CardKB: ASCII typing, Backspace, Enter submit */
+    assert(bitchat_kbd_feed_cardkb(&kb, 'H', out, sizeof(out)) == BitchatKbdEventChanged);
+    assert(bitchat_kbd_feed_cardkb(&kb, 'i', out, sizeof(out)) == BitchatKbdEventChanged);
+    assert(bitchat_kbd_feed_cardkb(&kb, '!', out, sizeof(out)) == BitchatKbdEventChanged);
+    assert(bitchat_kbd_feed_cardkb(&kb, 0x08, out, sizeof(out)) == BitchatKbdEventChanged);
+    assert(strcmp(kb.buf, "Hi") == 0);
+    assert(bitchat_kbd_feed_cardkb(&kb, 0x0D, out, sizeof(out)) == BitchatKbdEventSubmit);
+    assert(strcmp(out, "Hi") == 0);
+    assert(kb.len == 0);
+
+    /* CardKB: Escape clear + arrow keys */
+    assert(bitchat_kbd_feed_cardkb(&kb, 'X', out, sizeof(out)) == BitchatKbdEventChanged);
+    assert(bitchat_kbd_feed_cardkb(&kb, 0x1B, out, sizeof(out)) == BitchatKbdEventCleared);
+    assert(kb.len == 0);
+    assert(bitchat_kbd_feed_cardkb(&kb, BITCHAT_CARDKB_KEY_UP, out, sizeof(out)) == BitchatKbdEventScrollUp);
+    assert(bitchat_kbd_feed_cardkb(&kb, BITCHAT_CARDKB_KEY_DOWN, out, sizeof(out)) == BitchatKbdEventScrollDown);
+    assert(bitchat_kbd_feed_cardkb(&kb, 0x00, out, sizeof(out)) == BitchatKbdEventNone);
+
+    /* UART: ASCII typing, 0x7F Backspace, ANSI arrow keys, ESC timeout clear, max-len clamp */
+    assert(bitchat_kbd_feed_uart(&kb, 'O', out, sizeof(out)) == BitchatKbdEventChanged);
+    assert(bitchat_kbd_feed_uart(&kb, 'K', out, sizeof(out)) == BitchatKbdEventChanged);
+    assert(bitchat_kbd_feed_uart(&kb, 0x7F, out, sizeof(out)) == BitchatKbdEventChanged);
+    assert(strcmp(kb.buf, "O") == 0);
+    assert(bitchat_kbd_feed_uart(&kb, 0x1B, out, sizeof(out)) == BitchatKbdEventNone);
+    assert(bitchat_kbd_feed_uart(&kb, '[', out, sizeof(out)) == BitchatKbdEventNone);
+    assert(bitchat_kbd_feed_uart(&kb, 'A', out, sizeof(out)) == BitchatKbdEventScrollUp);
+    assert(strcmp(kb.buf, "O") == 0);
+    assert(bitchat_kbd_feed_uart(&kb, 0x1B, out, sizeof(out)) == BitchatKbdEventNone);
+    assert(bitchat_kbd_uart_esc_timeout(&kb) == BitchatKbdEventCleared);
+    assert(kb.len == 0);
+
+    /* Max-length clamp */
+    for(int i = 0; i < BITCHAT_KBD_MAX_LEN + 20; i++) {
+        BitchatKbdEvent ev = bitchat_kbd_feed_uart(&kb, 'a', out, sizeof(out));
+        if(i < BITCHAT_KBD_MAX_LEN) {
+            assert(ev == BitchatKbdEventChanged);
+        } else {
+            assert(ev == BitchatKbdEventNone);
+        }
+    }
+    assert(kb.len == BITCHAT_KBD_MAX_LEN);
+    assert(bitchat_kbd_feed_uart(&kb, '\n', out, sizeof(out)) == BitchatKbdEventSubmit);
+    assert(strlen(out) == BITCHAT_KBD_MAX_LEN);
+    assert(kb.len == 0);
+
+    printf("[PASS] test_external_keyboard\n");
+}
+
+int main(void) {
+    test_ed25519_rfc8032();
+    test_bitchat_packets();
+    test_dedup_frag_clock();
+    test_external_keyboard();
+    printf("ALL HOST TESTS PASSED.\n");
+    return 0;
+}

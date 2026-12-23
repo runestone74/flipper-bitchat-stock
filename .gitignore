@@ -1,0 +1,8 @@
+*.fap
+build/
+dist/
+.ufbt/
+tests/test_proto
+tests/test_*
+!tests/*.c
+!tests/*.h

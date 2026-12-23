@@ -1,0 +1,20 @@
+App(
+    appid="bitchat_stock",
+    name="Bitchat",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="bitchat_stock_app",
+    requires=["gui", "bt", "storage"],
+    stack_size=8 * 1024,
+    fap_icon="bitchat_10px.png",
+    fap_category="Bluetooth",
+    fap_description="Peripheral-only Bitchat BLE #mesh client for stock firmware",
+    fap_author="Rune",
+    fap_version="1.0",
+    sources=[
+        "bitchat_app.c",
+        "bitchat_ble.c",
+        "bitchat_proto.c",
+        "bitchat_kbd.c",
+        "crypto/ed25519_compact.c",
+    ],
+)

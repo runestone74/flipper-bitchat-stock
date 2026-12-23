@@ -1,0 +1,212 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "crypto/ed25519_compact.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Bitchat mainnet BLE UUIDs (128-bit, little-endian wire order for STM32WB/GAP) */
+/* Service:        F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C */
+/* Characteristic: A1B2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C5D */
+#define BITCHAT_SVC_UUID_LE     {0x5C, 0x4B, 0x3A, 0x2C, 0x1D, 0x8E, 0x3F, 0x9B,      0x5A, 0x4C, 0x9E, 0x4A, 0x2D, 0x5E, 0x7B, 0xF4}
+
+#define BITCHAT_CHAR_UUID_LE     {0x5D, 0x4C, 0x3B, 0x2A, 0x1F, 0x0E, 0x9D, 0x8C,      0x5B, 0x4A, 0xF6, 0xE5, 0xD4, 0xC3, 0xB2, 0xA1}
+
+#define BITCHAT_PROTO_VERSION_1 1
+#define BITCHAT_PROTO_VERSION_2 2
+#define BITCHAT_HEADER_SIZE_V1  14
+#define BITCHAT_HEADER_SIZE_V2  16
+#define BITCHAT_PEER_ID_SIZE    8
+#define BITCHAT_SIG_SIZE        64
+#define BITCHAT_TTL_DEFAULT     7
+
+#define BITCHAT_TYPE_ANNOUNCE   0x01
+#define BITCHAT_TYPE_MESSAGE    0x02
+#define BITCHAT_TYPE_LEAVE      0x03
+#define BITCHAT_TYPE_FRAGMENT   0x20
+
+#define BITCHAT_FLAG_HAS_RECIPIENT 0x01
+#define BITCHAT_FLAG_HAS_SIGNATURE 0x02
+#define BITCHAT_FLAG_IS_COMPRESSED 0x04
+#define BITCHAT_FLAG_HAS_ROUTE     0x08
+#define BITCHAT_FLAG_IS_RSR        0x10
+
+#define BITCHAT_TLV_NICKNAME    0x01
+#define BITCHAT_TLV_NOISE_PUB   0x02
+#define BITCHAT_TLV_SIGN_PUB    0x03
+
+#define BITCHAT_MAX_NICKNAME    24
+#define BITCHAT_MAX_PAYLOAD     1024
+#define BITCHAT_MAX_PACKET_WIRE 1280
+
+#define BITCHAT_FRAG_HEADER_LEN 13
+#define BITCHAT_FRAG_SLOTS      4
+#define BITCHAT_FRAG_MAX_TOTAL  16
+#define BITCHAT_FRAG_MAX_BUF    2048
+
+#define BITCHAT_DEDUP_SLOTS     64
+
+typedef struct {
+    uint8_t version;
+    uint8_t type;
+    uint8_t ttl;
+    uint64_t timestamp_ms;
+    uint8_t flags;
+    uint8_t sender_id[BITCHAT_PEER_ID_SIZE];
+    bool has_recipient;
+    uint8_t recipient_id[BITCHAT_PEER_ID_SIZE];
+    bool has_signature;
+    uint8_t signature[BITCHAT_SIG_SIZE];
+    bool is_compressed;
+    bool is_rsr;
+    uint16_t payload_len;
+    uint8_t payload[BITCHAT_MAX_PAYLOAD];
+} BitchatPacket;
+
+typedef struct {
+    char nickname[BITCHAT_MAX_NICKNAME + 1];
+    uint8_t noise_pub[X25519_KEY_SIZE];
+    uint8_t sign_pub[ED25519_PUBKEY_SIZE];
+} BitchatAnnounce;
+
+typedef struct {
+    uint8_t ed_seed[ED25519_SEED_SIZE];
+    uint8_t ed_pub[ED25519_PUBKEY_SIZE];
+    uint8_t noise_priv[X25519_KEY_SIZE];
+    uint8_t noise_pub[X25519_KEY_SIZE];
+    uint8_t peer_id[BITCHAT_PEER_ID_SIZE];
+    char nickname[BITCHAT_MAX_NICKNAME + 1];
+} BitchatIdentity;
+
+typedef struct {
+    uint64_t hashes[BITCHAT_DEDUP_SLOTS];
+    uint8_t head;
+    uint8_t count;
+} BitchatDedup;
+
+typedef struct {
+    bool active;
+    uint8_t sender_id[BITCHAT_PEER_ID_SIZE];
+    uint8_t frag_id[8];
+    uint8_t orig_type;
+    uint16_t total;
+    uint16_t received_mask;
+    uint16_t chunk_len[BITCHAT_FRAG_MAX_TOTAL];
+    uint16_t chunk_off[BITCHAT_FRAG_MAX_TOTAL];
+    uint16_t used;
+    uint64_t started_ms;
+    uint8_t buf[BITCHAT_FRAG_MAX_BUF];
+} BitchatFragSlot;
+
+typedef struct {
+    BitchatFragSlot slots[BITCHAT_FRAG_SLOTS];
+} BitchatFragTable;
+
+/* Identity helpers */
+void bitchat_identity_init(
+    BitchatIdentity* id,
+    const uint8_t ed_seed[ED25519_SEED_SIZE],
+    const uint8_t noise_priv[X25519_KEY_SIZE],
+    const char* nickname);
+
+void bitchat_peer_id_from_noise_pub(
+    const uint8_t noise_pub[X25519_KEY_SIZE],
+    uint8_t out_peer_id[BITCHAT_PEER_ID_SIZE]);
+
+/* PKCS#7 padding helpers matching permissionlesstech/bitchat MessagePadding.swift */
+size_t bitchat_padding_signing_block_size(size_t data_size);
+size_t bitchat_padding_optimal_block_size(size_t data_size);
+size_t bitchat_padding_pad(uint8_t* buf, size_t len, size_t target_size, size_t cap);
+bool bitchat_padding_unpad_len(const uint8_t* data, size_t len, size_t* out_unpadded_len);
+
+/* Wire encode/decode */
+size_t bitchat_packet_encode(
+    const BitchatPacket* pkt,
+    bool apply_padding,
+    uint8_t* out,
+    size_t out_cap);
+
+bool bitchat_packet_decode(const uint8_t* data, size_t len, BitchatPacket* out_pkt);
+
+/* Signing & verification (Ed25519 over canonical padded unsigned preimage) */
+bool bitchat_packet_sign(BitchatPacket* pkt, const BitchatIdentity* id);
+bool bitchat_packet_verify(
+    const BitchatPacket* pkt,
+    const uint8_t sign_pub[ED25519_PUBKEY_SIZE]);
+
+/* ANNOUNCE TLV encode/decode */
+size_t bitchat_announce_encode(
+    const BitchatAnnounce* ann,
+    uint8_t* out,
+    size_t out_cap);
+
+bool bitchat_announce_decode(
+    const uint8_t* data,
+    size_t len,
+    BitchatAnnounce* out_ann);
+
+/* High-level signed packet builders */
+bool bitchat_build_announce(
+    const BitchatIdentity* id,
+    uint64_t timestamp_ms,
+    BitchatPacket* out_pkt);
+
+bool bitchat_build_message(
+    const BitchatIdentity* id,
+    uint64_t timestamp_ms,
+    const char* text,
+    BitchatPacket* out_pkt);
+
+bool bitchat_build_leave(
+    const BitchatIdentity* id,
+    uint64_t timestamp_ms,
+    BitchatPacket* out_pkt);
+
+/* Deduplication ring buffer */
+void bitchat_dedup_init(BitchatDedup* d);
+/* Returns true if this packet is NEW (and records it); false if duplicate */
+bool bitchat_dedup_check_and_add(BitchatDedup* d, const BitchatPacket* pkt);
+
+/* Fragmentation & reassembly */
+void bitchat_frag_init(BitchatFragTable* tbl);
+
+/* Feeds a BITCHAT_TYPE_FRAGMENT packet.
+ * Returns true and writes reassembled wire bytes into out_wire/out_len when complete. */
+bool bitchat_frag_feed(
+    BitchatFragTable* tbl,
+    const BitchatPacket* frag_pkt,
+    uint64_t now_ms,
+    uint8_t* out_wire,
+    size_t out_cap,
+    size_t* out_len);
+
+/* Callback invoked for each encoded fragment wire packet */
+typedef bool (*BitchatFragEmitFn)(const uint8_t* wire, size_t wire_len, void* ctx);
+
+/* Splits an encoded wire packet into BITCHAT_TYPE_FRAGMENT packets whose wire length <= max_wire_len */
+bool bitchat_frag_split(
+    const uint8_t sender_id[BITCHAT_PEER_ID_SIZE],
+    uint8_t orig_type,
+    uint64_t timestamp_ms,
+    const uint8_t frag_id[8],
+    const uint8_t* wire,
+    size_t wire_len,
+    size_t max_wire_len,
+    BitchatFragEmitFn emit,
+    void* ctx);
+
+/* Clock synchronization helper */
+uint64_t bitchat_clock_now_ms(uint32_t rtc_unix_sec, int64_t offset_ms);
+bool bitchat_clock_observe_peer_ts(
+    uint32_t rtc_unix_sec,
+    uint64_t peer_ts_ms,
+    int64_t* io_offset_ms);
+
+#ifdef __cplusplus
+}
+#endif
