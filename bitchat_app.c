@@ -96,6 +96,7 @@ typedef enum {
     WorkerEvSendText,
     WorkerEvAnnounceNow,
     WorkerEvSaveConfig,
+    WorkerEvSetNickname,
     WorkerEvStop,
 } WorkerEventType;
 
@@ -129,6 +130,15 @@ typedef struct {
     PeerEntry peers[MAX_PEERS];
     int64_t clock_offset_ms;
     bool clock_synced;
+
+    /* Heap-owned worker/config scratch buffers (avoid large thread stack frames) */
+    BitchatPacket tx_pkt;
+    BitchatPacket rx_pkt;
+    BitchatPacket rx_inner_pkt;
+    uint8_t tx_wire[BITCHAT_MAX_PACKET_WIRE];
+    uint8_t rx_reassembled[BITCHAT_FRAG_MAX_BUF];
+    char kbd_submit[BITCHAT_KBD_MAX_LEN + 1];
+    char cfg_buf[384];
 
     /* External keyboards */
     BitchatKbdState kbd_state;
@@ -174,7 +184,7 @@ static bool hex_to_bytes(const char* hex, uint8_t* out, size_t len) {
     return true;
 }
 
-static void config_save(const BitchatApp* app) {
+static void config_save(BitchatApp* app) {
     Storage* storage = furi_record_open(RECORD_STORAGE);
     storage_simply_mkdir(storage, BITCHAT_DATA_DIR);
     File* f = storage_file_alloc(storage);
@@ -184,17 +194,17 @@ static void config_save(const BitchatApp* app) {
         bytes_to_hex(app->identity.ed_seed, ED25519_SEED_SIZE, ed_hex);
         bytes_to_hex(app->identity.noise_priv, X25519_KEY_SIZE, noise_hex);
 
-        char line[256];
         int n = snprintf(
-            line,
-            sizeof(line),
+            app->cfg_buf,
+            sizeof(app->cfg_buf),
             "nick=%s\ned_seed=%s\nnoise_priv=%s\nclock_offset=%lld\n",
             app->identity.nickname,
             ed_hex,
             noise_hex,
             (long long)app->clock_offset_ms);
         if(n > 0) {
-            storage_file_write(f, line, (size_t)n);
+            size_t to_write = ((size_t)n < sizeof(app->cfg_buf)) ? (size_t)n : (sizeof(app->cfg_buf) - 1);
+            storage_file_write(f, app->cfg_buf, to_write);
         }
         storage_file_close(f);
     }
@@ -211,12 +221,11 @@ static void config_load_or_init(BitchatApp* app) {
     Storage* storage = furi_record_open(RECORD_STORAGE);
     File* f = storage_file_alloc(storage);
     if(storage_file_open(f, BITCHAT_CONFIG_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
-        char buf[384];
-        size_t r = storage_file_read(f, buf, sizeof(buf) - 1);
-        buf[r] = '\0';
+        size_t r = storage_file_read(f, app->cfg_buf, sizeof(app->cfg_buf) - 1);
+        app->cfg_buf[r] = '\0';
         storage_file_close(f);
 
-        char* cur = buf;
+        char* cur = app->cfg_buf;
         while(*cur) {
             while(*cur == '\r' || *cur == '\n') cur++;
             if(!*cur) break;
@@ -362,46 +371,66 @@ static void remove_peer(BitchatApp* app, const uint8_t peer_id[BITCHAT_PEER_ID_S
  * Protocol TX / RX (runs strictly on worker thread)
  * ========================================================================= */
 
+static bool worker_post_event(
+    BitchatApp* app,
+    WorkerEventType type,
+    bool flag,
+    const void* data,
+    size_t len,
+    uint32_t timeout) {
+    if(!app || !app->evt_queue) return false;
+    WorkerEvent* ev = calloc(1, sizeof(WorkerEvent));
+    if(!ev) return false;
+    ev->type = type;
+    ev->flag = flag;
+    if(data && len > 0) {
+        if(len > sizeof(ev->data)) len = sizeof(ev->data);
+        memcpy(ev->data, data, len);
+        ev->len = len;
+    }
+    if(furi_message_queue_put(app->evt_queue, &ev, timeout) != FuriStatusOk) {
+        free(ev);
+        return false;
+    }
+    return true;
+}
+
 static void worker_send_packet(BitchatApp* app, const BitchatPacket* pkt) {
     if(!app->ble_profile || !bitchat_ble_is_subscribed(app->ble_profile)) return;
-    uint8_t wire[BITCHAT_MAX_PACKET_WIRE];
-    size_t wlen = bitchat_packet_encode(pkt, false, wire, sizeof(wire));
+    size_t wlen = bitchat_packet_encode(pkt, false, app->tx_wire, sizeof(app->tx_wire));
     if(wlen == 0) return;
     bitchat_ble_send_packet(
         app->ble_profile,
         app->identity.peer_id,
         pkt->type,
         pkt->timestamp_ms,
-        wire,
+        app->tx_wire,
         wlen);
 }
 
 static void worker_send_announce(BitchatApp* app) {
-    BitchatPacket pkt;
-    if(bitchat_build_announce(&app->identity, app_now_ms(app), &pkt)) {
-        bitchat_dedup_check_and_add(&app->dedup, &pkt);
-        worker_send_packet(app, &pkt);
+    if(bitchat_build_announce(&app->identity, app_now_ms(app), &app->tx_pkt)) {
+        bitchat_dedup_check_and_add(&app->dedup, &app->tx_pkt);
+        worker_send_packet(app, &app->tx_pkt);
     }
 }
 
 static void worker_send_leave(BitchatApp* app) {
-    BitchatPacket pkt;
-    if(bitchat_build_leave(&app->identity, app_now_ms(app), &pkt)) {
-        worker_send_packet(app, &pkt);
+    if(bitchat_build_leave(&app->identity, app_now_ms(app), &app->tx_pkt)) {
+        worker_send_packet(app, &app->tx_pkt);
     }
 }
 
 static void worker_send_message(BitchatApp* app, const char* text) {
     if(!text || text[0] == '\0') return;
-    BitchatPacket pkt;
-    if(bitchat_build_message(&app->identity, app_now_ms(app), text, &pkt)) {
-        bitchat_dedup_check_and_add(&app->dedup, &pkt);
-        worker_send_packet(app, &pkt);
+    if(bitchat_build_message(&app->identity, app_now_ms(app), text, &app->tx_pkt)) {
+        bitchat_dedup_check_and_add(&app->dedup, &app->tx_pkt);
+        worker_send_packet(app, &app->tx_pkt);
         chat_push_msg(app, app->identity.nickname, text, true, false);
     }
 }
 
-static void worker_handle_decoded_packet(BitchatApp* app, const BitchatPacket* pkt) {
+static void worker_handle_nonfrag_packet(BitchatApp* app, const BitchatPacket* pkt) {
     /* Ignore own echoed packets */
     if(memcmp(pkt->sender_id, app->identity.peer_id, BITCHAT_PEER_ID_SIZE) == 0) return;
 
@@ -415,19 +444,6 @@ static void worker_handle_decoded_packet(BitchatApp* app, const BitchatPacket* p
             ChatViewModel * m,
             { m->clock_synced = true; },
             true);
-    }
-
-    if(pkt->type == BITCHAT_TYPE_FRAGMENT) {
-        uint8_t reassembled[BITCHAT_FRAG_MAX_BUF];
-        size_t rlen = 0;
-        if(bitchat_frag_feed(
-               &app->frag_tbl, pkt, app_now_ms(app), reassembled, sizeof(reassembled), &rlen)) {
-            BitchatPacket inner;
-            if(bitchat_packet_decode(reassembled, rlen, &inner)) {
-                worker_handle_decoded_packet(app, &inner);
-            }
-        }
-        return;
     }
 
     if(!bitchat_dedup_check_and_add(&app->dedup, pkt)) return;
@@ -498,6 +514,29 @@ static void worker_handle_decoded_packet(BitchatApp* app, const BitchatPacket* p
             chat_push_msg(app, "*", sys, false, true);
         }
     }
+}
+
+static void worker_handle_decoded_packet(BitchatApp* app, const BitchatPacket* pkt) {
+    if(memcmp(pkt->sender_id, app->identity.peer_id, BITCHAT_PEER_ID_SIZE) == 0) return;
+
+    if(pkt->type == BITCHAT_TYPE_FRAGMENT) {
+        size_t rlen = 0;
+        if(bitchat_frag_feed(
+               &app->frag_tbl,
+               pkt,
+               app_now_ms(app),
+               app->rx_reassembled,
+               sizeof(app->rx_reassembled),
+               &rlen)) {
+            if(bitchat_packet_decode(app->rx_reassembled, rlen, &app->rx_inner_pkt) &&
+               app->rx_inner_pkt.type != BITCHAT_TYPE_FRAGMENT) {
+                worker_handle_nonfrag_packet(app, &app->rx_inner_pkt);
+            }
+        }
+        return;
+    }
+
+    worker_handle_nonfrag_packet(app, pkt);
 }
 
 /* =========================================================================
@@ -606,7 +645,6 @@ static void handle_kbd_event(BitchatApp* app, BitchatKbdEvent ev, const char* su
 }
 
 static void ext_kbd_poll(BitchatApp* app) {
-    char submit_buf[BITCHAT_KBD_MAX_LEN + 1];
     uint32_t now = furi_get_tick();
 
     /* 1. Poll I2C CardKB (0x5F on external I2C, C0/C1) with 2 s backoff when absent */
@@ -623,10 +661,10 @@ static void ext_kbd_poll(BitchatApp* app) {
             uint8_t key = 0;
             if(furi_hal_i2c_rx(&furi_hal_i2c_handle_external, BITCHAT_CARDKB_I2C_ADDR_8BIT, &key, 1, 5)) {
                 if(key != 0) {
-                    BitchatKbdEvent ev =
-                        bitchat_kbd_feed_cardkb(&app->kbd_state, key, submit_buf, sizeof(submit_buf));
+                    BitchatKbdEvent ev = bitchat_kbd_feed_cardkb(
+                        &app->kbd_state, key, app->kbd_submit, sizeof(app->kbd_submit));
                     furi_hal_i2c_release(&furi_hal_i2c_handle_external);
-                    handle_kbd_event(app, ev, submit_buf);
+                    handle_kbd_event(app, ev, app->kbd_submit);
                     goto poll_uart;
                 }
             } else {
@@ -643,14 +681,14 @@ poll_uart:
         uint8_t b = app->uart_ring[app->uart_tail];
         app->uart_tail = (uint8_t)((app->uart_tail + 1) % UART_RING_SIZE);
         if(b == 0x1B) app->uart_esc_tick = now;
-        BitchatKbdEvent ev =
-            bitchat_kbd_feed_uart(&app->kbd_state, b, submit_buf, sizeof(submit_buf));
-        handle_kbd_event(app, ev, submit_buf);
+        BitchatKbdEvent ev = bitchat_kbd_feed_uart(
+            &app->kbd_state, b, app->kbd_submit, sizeof(app->kbd_submit));
+        handle_kbd_event(app, ev, app->kbd_submit);
     }
     if(app->kbd_state.esc_state == BitchatEscSeen &&
        (now - app->uart_esc_tick) > furi_ms_to_ticks(80)) {
         BitchatKbdEvent ev = bitchat_kbd_uart_esc_timeout(&app->kbd_state);
-        handle_kbd_event(app, ev, submit_buf);
+        handle_kbd_event(app, ev, app->kbd_submit);
     }
 }
 
@@ -663,38 +701,57 @@ static int32_t bitchat_worker_thread(void* context) {
     uint32_t last_announce_tick = 0;
 
     while(true) {
-        WorkerEvent ev;
+        WorkerEvent* ev = NULL;
         FuriStatus st = furi_message_queue_get(app->evt_queue, &ev, furi_ms_to_ticks(40));
-        if(st == FuriStatusOk) {
-            if(ev.type == WorkerEvStop) {
+        if(st == FuriStatusOk && ev) {
+            bool stop = false;
+            if(ev->type == WorkerEvStop) {
                 worker_send_leave(app);
-                break;
-            } else if(ev.type == WorkerEvBleRx) {
-                BitchatPacket pkt;
-                if(bitchat_packet_decode(ev.data, ev.len, &pkt)) {
-                    worker_handle_decoded_packet(app, &pkt);
+                stop = true;
+            } else if(ev->type == WorkerEvBleRx) {
+                if(bitchat_packet_decode(ev->data, ev->len, &app->rx_pkt)) {
+                    worker_handle_decoded_packet(app, &app->rx_pkt);
                 }
-            } else if(ev.type == WorkerEvBleSub) {
+            } else if(ev->type == WorkerEvBleSub) {
                 with_view_model(
                     app->chat_view,
                     ChatViewModel * m,
-                    { m->ble_subscribed = ev.flag; },
+                    { m->ble_subscribed = ev->flag; },
                     true);
-                if(ev.flag) {
+                if(ev->flag) {
                     worker_send_announce(app);
                     last_announce_tick = furi_get_tick();
                 }
-            } else if(ev.type == WorkerEvSendText) {
-                ev.data[sizeof(ev.data) - 1] = '\0';
-                worker_send_message(app, (const char*)ev.data);
-            } else if(ev.type == WorkerEvAnnounceNow) {
+            } else if(ev->type == WorkerEvSendText) {
+                ev->data[sizeof(ev->data) - 1] = '\0';
+                bitchat_kbd_clear(&app->kbd_state);
+                worker_send_message(app, (const char*)ev->data);
+            } else if(ev->type == WorkerEvAnnounceNow) {
                 worker_send_announce(app);
                 last_announce_tick = furi_get_tick();
-            } else if(ev.type == WorkerEvSaveConfig) {
+            } else if(ev->type == WorkerEvSaveConfig) {
                 config_save(app);
                 worker_send_announce(app);
                 last_announce_tick = furi_get_tick();
+            } else if(ev->type == WorkerEvSetNickname) {
+                ev->data[sizeof(ev->data) - 1] = '\0';
+                size_t l = strlen((const char*)ev->data);
+                if(l > BITCHAT_MAX_NICKNAME) l = BITCHAT_MAX_NICKNAME;
+                if(l > 0) {
+                    memcpy(app->identity.nickname, ev->data, l);
+                    app->identity.nickname[l] = '\0';
+                    with_view_model(
+                        app->chat_view,
+                        ChatViewModel * m,
+                        { snprintf(m->self_nick, sizeof(m->self_nick), "%s", app->identity.nickname); },
+                        true);
+                    config_save(app);
+                    worker_send_announce(app);
+                    last_announce_tick = furi_get_tick();
+                }
             }
+            free(ev);
+            if(stop) break;
         }
 
         ext_kbd_poll(app);
@@ -717,15 +774,12 @@ static int32_t bitchat_worker_thread(void* context) {
 static void on_ble_rx(const uint8_t* data, size_t len, void* context) {
     BitchatApp* app = (BitchatApp*)context;
     if(!data || len == 0 || len > BITCHAT_BLE_CHAR_MAX_LEN) return;
-    WorkerEvent ev = {.type = WorkerEvBleRx, .len = len};
-    memcpy(ev.data, data, len);
-    furi_message_queue_put(app->evt_queue, &ev, 0);
+    worker_post_event(app, WorkerEvBleRx, false, data, len, 0);
 }
 
 static void on_ble_subscribe(bool subscribed, void* context) {
     BitchatApp* app = (BitchatApp*)context;
-    WorkerEvent ev = {.type = WorkerEvBleSub, .flag = subscribed};
-    furi_message_queue_put(app->evt_queue, &ev, 0);
+    worker_post_event(app, WorkerEvBleSub, subscribed, NULL, 0, 0);
 }
 
 static void on_bt_status_changed(BtStatus status, void* context) {
@@ -859,19 +913,18 @@ static bool chat_input_cb(InputEvent* event, void* context) {
     }
 
     if(event->type == InputTypeShort && event->key == InputKeyOk) {
-        char prefill[MAX_MSG_TEXT + 1] = {0};
         with_view_model(
             app->chat_view,
             ChatViewModel * m,
             {
                 if(m->compose[0] != '\0') {
-                    snprintf(prefill, sizeof(prefill), "%s", m->compose);
+                    snprintf(app->text_buf, sizeof(app->text_buf), "%s", m->compose);
                 } else {
-                    snprintf(prefill, sizeof(prefill), "%s", k_presets[m->preset_idx]);
+                    snprintf(app->text_buf, sizeof(app->text_buf), "%s", k_presets[m->preset_idx]);
                 }
             },
             false);
-        open_text_input(app, TextModeMessage, "Send to #mesh:", prefill);
+        open_text_input(app, TextModeMessage, "Send to #mesh:", NULL);
         return true;
     }
 
@@ -887,10 +940,9 @@ static void text_input_done_cb(void* context) {
     BitchatApp* app = (BitchatApp*)context;
     if(app->text_mode == TextModeMessage) {
         if(app->text_buf[0] != '\0') {
-            WorkerEvent ev = {.type = WorkerEvSendText};
-            snprintf((char*)ev.data, sizeof(ev.data), "%s", app->text_buf);
-            furi_message_queue_put(app->evt_queue, &ev, 0);
-            bitchat_kbd_clear(&app->kbd_state);
+            size_t len = strlen(app->text_buf);
+            if(len > MAX_MSG_TEXT) len = MAX_MSG_TEXT;
+            worker_post_event(app, WorkerEvSendText, false, app->text_buf, len + 1, 0);
             with_view_model(
                 app->chat_view,
                 ChatViewModel * m,
@@ -902,17 +954,9 @@ static void text_input_done_cb(void* context) {
         }
     } else if(app->text_mode == TextModeNickname) {
         if(app->text_buf[0] != '\0') {
-            size_t l = strlen(app->text_buf);
-            if(l > BITCHAT_MAX_NICKNAME) l = BITCHAT_MAX_NICKNAME;
-            memcpy(app->identity.nickname, app->text_buf, l);
-            app->identity.nickname[l] = '\0';
-            with_view_model(
-                app->chat_view,
-                ChatViewModel * m,
-                { snprintf(m->self_nick, sizeof(m->self_nick), "%s", app->identity.nickname); },
-                true);
-            WorkerEvent ev = {.type = WorkerEvSaveConfig};
-            furi_message_queue_put(app->evt_queue, &ev, 0);
+            size_t len = strlen(app->text_buf);
+            if(len > BITCHAT_MAX_NICKNAME) len = BITCHAT_MAX_NICKNAME;
+            worker_post_event(app, WorkerEvSetNickname, false, app->text_buf, len + 1, 0);
         }
     }
     view_dispatcher_switch_to_view(app->view_dispatcher, ViewChat);
@@ -924,7 +968,9 @@ static void open_text_input(
     const char* header,
     const char* prefill) {
     app->text_mode = mode;
-    snprintf(app->text_buf, sizeof(app->text_buf), "%s", prefill ? prefill : "");
+    if(prefill) {
+        snprintf(app->text_buf, sizeof(app->text_buf), "%s", prefill);
+    }
     size_t max_len = (mode == TextModeNickname) ? BITCHAT_MAX_NICKNAME : MAX_MSG_TEXT;
     text_input_reset(app->text_input);
     text_input_set_header_text(app->text_input, header);
@@ -966,8 +1012,7 @@ static void submenu_cb(void* context, uint32_t index) {
     } else if(index == MenuNickname) {
         open_text_input(app, TextModeNickname, "Nickname:", app->identity.nickname);
     } else if(index == MenuAnnounce) {
-        WorkerEvent ev = {.type = WorkerEvAnnounceNow};
-        furi_message_queue_put(app->evt_queue, &ev, 0);
+        worker_post_event(app, WorkerEvAnnounceNow, false, NULL, 0, 0);
         view_dispatcher_switch_to_view(app->view_dispatcher, ViewChat);
     } else if(index == MenuClearChat) {
         with_view_model(
@@ -1045,10 +1090,10 @@ int32_t bitchat_stock_app(void* p) {
     view_dispatcher_add_view(app->view_dispatcher, ViewPeers, widget_get_view(app->peers_widget));
 
     /* Start worker thread & external keyboard listeners */
-    app->evt_queue = furi_message_queue_alloc(16, sizeof(WorkerEvent));
+    app->evt_queue = furi_message_queue_alloc(16, sizeof(WorkerEvent*));
     ext_kbd_init(app);
     app->worker_thread =
-        furi_thread_alloc_ex("BitchatWorker", 6 * 1024, bitchat_worker_thread, app);
+        furi_thread_alloc_ex("BitchatWorker", 8 * 1024, bitchat_worker_thread, app);
     furi_thread_start(app->worker_thread);
 
     /* Start Bitchat BLE peripheral profile on stock firmware */
@@ -1070,10 +1115,13 @@ int32_t bitchat_stock_app(void* p) {
     view_dispatcher_run(app->view_dispatcher);
 
     /* Clean teardown: send LEAVE, stop worker, release UART, restore default Flipper BT */
-    WorkerEvent stop_ev = {.type = WorkerEvStop};
-    furi_message_queue_put(app->evt_queue, &stop_ev, FuriWaitForever);
+    worker_post_event(app, WorkerEvStop, false, NULL, 0, FuriWaitForever);
     furi_thread_join(app->worker_thread);
     furi_thread_free(app->worker_thread);
+    WorkerEvent* leftover = NULL;
+    while(furi_message_queue_get(app->evt_queue, &leftover, 0) == FuriStatusOk) {
+        free(leftover);
+    }
     furi_message_queue_free(app->evt_queue);
     ext_kbd_deinit(app);
 

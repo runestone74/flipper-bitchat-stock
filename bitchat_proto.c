@@ -1,5 +1,6 @@
 #include "bitchat_proto.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static uint16_t rd_be16(const uint8_t* p) {
@@ -105,32 +106,39 @@ bool bitchat_padding_unpad_len(const uint8_t* data, size_t len, size_t* out_unpa
  * Wire Encode / Decode
  * ========================================================================= */
 
-size_t bitchat_packet_encode(
+static size_t packet_encode_internal(
     const BitchatPacket* pkt,
+    bool force_unsigned_v1,
     bool apply_padding,
     uint8_t* out,
     size_t out_cap) {
     if(!pkt || !out) return 0;
-    uint8_t ver = (pkt->version == 0) ? BITCHAT_PROTO_VERSION_1 : pkt->version;
+    uint8_t ver = force_unsigned_v1
+                      ? BITCHAT_PROTO_VERSION_1
+                      : ((pkt->version == 0) ? BITCHAT_PROTO_VERSION_1 : pkt->version);
     if(ver != BITCHAT_PROTO_VERSION_1) return 0;
     if(pkt->payload_len > BITCHAT_MAX_PAYLOAD) return 0;
+
+    uint8_t ttl = force_unsigned_v1 ? 0 : pkt->ttl;
+    bool has_sig = force_unsigned_v1 ? false : pkt->has_signature;
+    bool is_rsr = force_unsigned_v1 ? false : pkt->is_rsr;
 
     size_t total = BITCHAT_HEADER_SIZE_V1 + BITCHAT_PEER_ID_SIZE;
     if(pkt->has_recipient) total += BITCHAT_PEER_ID_SIZE;
     total += pkt->payload_len;
-    if(pkt->has_signature) total += BITCHAT_SIG_SIZE;
+    if(has_sig) total += BITCHAT_SIG_SIZE;
     if(total > out_cap) return 0;
 
     uint8_t flags = 0;
     if(pkt->has_recipient) flags |= BITCHAT_FLAG_HAS_RECIPIENT;
-    if(pkt->has_signature) flags |= BITCHAT_FLAG_HAS_SIGNATURE;
+    if(has_sig) flags |= BITCHAT_FLAG_HAS_SIGNATURE;
     if(pkt->is_compressed) flags |= BITCHAT_FLAG_IS_COMPRESSED;
-    if(pkt->is_rsr) flags |= BITCHAT_FLAG_IS_RSR;
+    if(is_rsr) flags |= BITCHAT_FLAG_IS_RSR;
 
     size_t pos = 0;
     out[pos++] = ver;
     out[pos++] = pkt->type;
-    out[pos++] = pkt->ttl;
+    out[pos++] = ttl;
     wr_be64(out + pos, pkt->timestamp_ms);
     pos += 8;
     out[pos++] = flags;
@@ -150,7 +158,7 @@ size_t bitchat_packet_encode(
         pos += pkt->payload_len;
     }
 
-    if(pkt->has_signature) {
+    if(has_sig) {
         memcpy(out + pos, pkt->signature, BITCHAT_SIG_SIZE);
         pos += BITCHAT_SIG_SIZE;
     }
@@ -161,6 +169,14 @@ size_t bitchat_packet_encode(
     }
 
     return pos;
+}
+
+size_t bitchat_packet_encode(
+    const BitchatPacket* pkt,
+    bool apply_padding,
+    uint8_t* out,
+    size_t out_cap) {
+    return packet_encode_internal(pkt, false, apply_padding, out, out_cap);
 }
 
 static bool decode_core(const uint8_t* data, size_t len, BitchatPacket* out) {
@@ -252,24 +268,27 @@ static size_t encode_unsigned_for_signing(
     const BitchatPacket* pkt,
     uint8_t* buf,
     size_t buf_cap) {
-    BitchatPacket copy = *pkt;
-    copy.version = BITCHAT_PROTO_VERSION_1;
-    copy.ttl = 0;
-    copy.has_signature = false;
-    copy.is_rsr = false;
-    return bitchat_packet_encode(&copy, false, buf, buf_cap);
+    return packet_encode_internal(pkt, true, false, buf, buf_cap);
 }
+
+#define BITCHAT_PREIMAGE_CAP 2048
 
 bool bitchat_packet_sign(BitchatPacket* pkt, const BitchatIdentity* id) {
     if(!pkt || !id) return false;
-    uint8_t preimage[2048];
-    size_t raw_len = encode_unsigned_for_signing(pkt, preimage, sizeof(preimage));
-    if(raw_len == 0) return false;
+    uint8_t* preimage = malloc(BITCHAT_PREIMAGE_CAP);
+    if(!preimage) return false;
+
+    size_t raw_len = encode_unsigned_for_signing(pkt, preimage, BITCHAT_PREIMAGE_CAP);
+    if(raw_len == 0) {
+        free(preimage);
+        return false;
+    }
 
     size_t target = bitchat_padding_signing_block_size(raw_len);
-    size_t padded_len = bitchat_padding_pad(preimage, raw_len, target, sizeof(preimage));
+    size_t padded_len = bitchat_padding_pad(preimage, raw_len, target, BITCHAT_PREIMAGE_CAP);
 
     bc_ed25519_sign(pkt->signature, preimage, padded_len, id->ed_seed, id->ed_pub);
+    free(preimage);
     pkt->has_signature = true;
     return true;
 }
@@ -280,32 +299,42 @@ bool bitchat_packet_verify(
     if(!pkt || !sign_pub || !pkt->has_signature) return false;
     if(pkt->version != BITCHAT_PROTO_VERSION_1) return false;
 
-    uint8_t preimage[2048];
-    size_t raw_len = encode_unsigned_for_signing(pkt, preimage, sizeof(preimage));
-    if(raw_len == 0) return false;
+    uint8_t* preimage = malloc(BITCHAT_PREIMAGE_CAP);
+    if(!preimage) return false;
+
+    size_t raw_len = encode_unsigned_for_signing(pkt, preimage, BITCHAT_PREIMAGE_CAP);
+    if(raw_len == 0) {
+        free(preimage);
+        return false;
+    }
+
+    bool ok = false;
 
     /* 1. Standard signingBlockSize preimage (iOS 1.x / 2.2+ & Android) */
     size_t sign_sz = bitchat_padding_signing_block_size(raw_len);
-    size_t len1 = bitchat_padding_pad(preimage, raw_len, sign_sz, sizeof(preimage));
+    size_t len1 = bitchat_padding_pad(preimage, raw_len, sign_sz, BITCHAT_PREIMAGE_CAP);
     if(bc_ed25519_verify(pkt->signature, preimage, len1, sign_pub)) {
-        return true;
+        ok = true;
     }
 
     /* 2. Wire-padded optimalBlockSize preimage (iOS 2.0.0 / 2.1.0 compatibility) */
-    size_t wire_sz = bitchat_padding_optimal_block_size(raw_len);
-    if(wire_sz != sign_sz) {
-        size_t len2 = bitchat_padding_pad(preimage, raw_len, wire_sz, sizeof(preimage));
-        if(len2 != len1 && bc_ed25519_verify(pkt->signature, preimage, len2, sign_pub)) {
-            return true;
+    if(!ok) {
+        size_t wire_sz = bitchat_padding_optimal_block_size(raw_len);
+        if(wire_sz != sign_sz) {
+            size_t len2 = bitchat_padding_pad(preimage, raw_len, wire_sz, BITCHAT_PREIMAGE_CAP);
+            if(len2 != len1 && bc_ed25519_verify(pkt->signature, preimage, len2, sign_pub)) {
+                ok = true;
+            }
         }
     }
 
     /* 3. Unpadded fallback */
-    if(len1 != raw_len && bc_ed25519_verify(pkt->signature, preimage, raw_len, sign_pub)) {
-        return true;
+    if(!ok && len1 != raw_len && bc_ed25519_verify(pkt->signature, preimage, raw_len, sign_pub)) {
+        ok = true;
     }
 
-    return false;
+    free(preimage);
+    return ok;
 }
 
 /* =========================================================================
@@ -601,32 +630,42 @@ bool bitchat_frag_split(
     size_t total = (wire_len + chunk_cap - 1) / chunk_cap;
     if(total == 0 || total > BITCHAT_FRAG_MAX_TOTAL) return false;
 
-    BitchatPacket fpkt;
-    uint8_t fwire[BITCHAT_MAX_PACKET_WIRE];
+    typedef struct {
+        BitchatPacket fpkt;
+        uint8_t fwire[BITCHAT_MAX_PACKET_WIRE];
+    } FragSplitScratch;
+
+    FragSplitScratch* sc = malloc(sizeof(FragSplitScratch));
+    if(!sc) return false;
+
+    bool ok = true;
     for(size_t idx = 0; idx < total; idx++) {
         size_t off = idx * chunk_cap;
         size_t clen = wire_len - off;
         if(clen > chunk_cap) clen = chunk_cap;
 
-        memset(&fpkt, 0, sizeof(fpkt));
-        fpkt.version = BITCHAT_PROTO_VERSION_1;
-        fpkt.type = BITCHAT_TYPE_FRAGMENT;
-        fpkt.ttl = BITCHAT_TTL_DEFAULT;
-        fpkt.timestamp_ms = timestamp_ms;
-        memcpy(fpkt.sender_id, sender_id, BITCHAT_PEER_ID_SIZE);
+        memset(&sc->fpkt, 0, sizeof(sc->fpkt));
+        sc->fpkt.version = BITCHAT_PROTO_VERSION_1;
+        sc->fpkt.type = BITCHAT_TYPE_FRAGMENT;
+        sc->fpkt.ttl = BITCHAT_TTL_DEFAULT;
+        sc->fpkt.timestamp_ms = timestamp_ms;
+        memcpy(sc->fpkt.sender_id, sender_id, BITCHAT_PEER_ID_SIZE);
 
-        memcpy(fpkt.payload, frag_id, 8);
-        wr_be16(fpkt.payload + 8, (uint16_t)idx);
-        wr_be16(fpkt.payload + 10, (uint16_t)total);
-        fpkt.payload[12] = orig_type;
-        memcpy(fpkt.payload + BITCHAT_FRAG_HEADER_LEN, wire + off, clen);
-        fpkt.payload_len = (uint16_t)(BITCHAT_FRAG_HEADER_LEN + clen);
+        memcpy(sc->fpkt.payload, frag_id, 8);
+        wr_be16(sc->fpkt.payload + 8, (uint16_t)idx);
+        wr_be16(sc->fpkt.payload + 10, (uint16_t)total);
+        sc->fpkt.payload[12] = orig_type;
+        memcpy(sc->fpkt.payload + BITCHAT_FRAG_HEADER_LEN, wire + off, clen);
+        sc->fpkt.payload_len = (uint16_t)(BITCHAT_FRAG_HEADER_LEN + clen);
 
-        size_t wlen = bitchat_packet_encode(&fpkt, false, fwire, sizeof(fwire));
-        if(wlen == 0) return false;
-        if(!emit(fwire, wlen, ctx)) return false;
+        size_t wlen = bitchat_packet_encode(&sc->fpkt, false, sc->fwire, sizeof(sc->fwire));
+        if(wlen == 0 || !emit(sc->fwire, wlen, ctx)) {
+            ok = false;
+            break;
+        }
     }
-    return true;
+    free(sc);
+    return ok;
 }
 
 /* =========================================================================
