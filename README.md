@@ -1,8 +1,16 @@
 # Bitchat for Flipper Zero (Stock Firmware)
 
-A peripheral-only **Bitchat BLE** client (`.fap`) for the **Flipper Zero** that runs directly on **official stock Flipper Zero firmware** (no custom firmware or ST full BLE radio stack required).
+**Bitchat on your Flipper, no custom firmware.**
 
-Nearby iPhone, Android, or Mac devices running [bitchat](https://github.com/permissionlesstech/bitchat) act as BLE centrals, automatically discover the Flipper via the Bitchat mainnet 128-bit service UUID, and connect without pairing so you can read and send signed messages in public `#mesh` chat and end-to-end encrypted private DMs.
+Want Bitchat on your Flipper without replacing the official firmware? This peripheral-only **Bitchat BLE** client (.fap) runs directly on **official stock Flipper Zero firmware**, with no custom firmware or ST full BLE radio stack required.
+
+Nearby iPhone, Android, or Mac devices running [bitchat](https://github.com/permissionlesstech/bitchat) discover the Flipper and connect without pairing.
+
+- **Public #mesh chat** with Ed25519 signed messages.
+- **Private 1-to-1 DMs**, end-to-end encrypted.
+- **Quick replies** from presets on the SD card, typed on the on-screen keyboard or an optional external keyboard.
+
+One more thing: on exit the app restores the default Bluetooth profile, so the Flipper mobile app reconnects normally.
 
 ## Screenshots
 
