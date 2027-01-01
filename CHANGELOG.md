@@ -1,3 +1,9 @@
+v0.6.1:
+Reduced RAM usage so the app fits in the Flipper heap on stock firmware.
+Scratch buffers that are never used at the same time now share storage, and the config/preset file buffers are allocated only while loading or saving.
+Reduced chat history to 16 messages, Noise DM sessions to 3 and fragment reassembly slots to 2.
+Added a check for a failed app state allocation.
+
 v0.6:
 Added private 1-to-1 end-to-end encrypted DMs using Noise_XX_25519_ChaChaPoly_SHA256 with automatic handshakes and delivery receipts.
 Added decompression for compressed Bitchat packets (isCompressed / raw DEFLATE).

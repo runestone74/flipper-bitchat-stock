@@ -9,7 +9,7 @@ App(
     fap_category="Bluetooth",
     fap_description="Bitchat #mesh chat and encrypted DMs on stock Flipper firmware",
     fap_author="Rune",
-    fap_version="0.6",
+    fap_version="0.6.1",
     sources=[
         "bitchat_app.c",
         "bitchat_ble.c",

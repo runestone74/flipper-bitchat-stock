@@ -32,10 +32,10 @@
 #define BITCHAT_CONFIG_PATH  APP_DATA_PATH("config.txt")
 #define BITCHAT_PRESETS_PATH APP_DATA_PATH("presets.txt")
 
-#define MAX_CHAT_MSGS          32
+#define MAX_CHAT_MSGS          16
 #define MAX_MSG_TEXT           160
 #define MAX_PEERS              16
-#define MAX_NOISE_SESSIONS     6
+#define MAX_NOISE_SESSIONS     3
 #define UART_RING_SIZE         128
 
 /* Incoming message alert sequences (Flipper Stock RECORD_NOTIFICATION) */
@@ -200,19 +200,20 @@ typedef struct {
     int64_t clock_offset_ms;
     bool clock_synced;
 
-    /* Heap-owned worker/config/crypto scratch buffers (avoid large thread stack frames) */
+    /* Heap-owned worker/crypto scratch buffers (avoid large thread stack frames).
+     * The worker is single-threaded, so buffers that are never live at the same
+     * time share storage:
+     * - rx_pkt holds the decoded outer packet, and is reused for the inner
+     *   packet once fragment reassembly has finished reading the outer one.
+     * - wire_scratch holds the reassembled fragment bytes until they are decoded,
+     *   and later the Noise ciphertext and the encoded TX wire.
+     * - noise_pt_buf holds Noise plaintext and handshake message output.
+     * Config/preset file buffers are allocated only while loading or saving. */
     BitchatPacket tx_pkt;
     BitchatPacket rx_pkt;
-    BitchatPacket rx_inner_pkt;
-    uint8_t tx_wire[BITCHAT_MAX_PACKET_WIRE];
-    uint8_t rx_reassembled[BITCHAT_FRAG_MAX_BUF];
+    uint8_t wire_scratch[BITCHAT_FRAG_MAX_BUF];
     uint8_t noise_pt_buf[BITCHAT_MAX_PAYLOAD];
-    uint8_t noise_ct_buf[BITCHAT_MAX_PAYLOAD];
-    uint8_t noise_hs_buf[160];
     char kbd_submit[BITCHAT_KBD_MAX_LEN + 1];
-    char cfg_buf[1024];
-    char presets_buf[1536];
-    BitchatConfig tmp_cfg;
 
     /* External keyboards */
     BitchatKbdState kbd_state;
@@ -247,7 +248,12 @@ static void app_trigger_alert(BitchatApp* app) {
     }
 }
 
+#define BITCHAT_CFG_BUF_SIZE     1024
+#define BITCHAT_PRESETS_BUF_SIZE 1536
+
 static void config_save(BitchatApp* app) {
+    char* cfg_buf = malloc(BITCHAT_CFG_BUF_SIZE);
+    if(!cfg_buf) return;
     Storage* storage = furi_record_open(RECORD_STORAGE);
     storage_simply_mkdir(storage, BITCHAT_DATA_DIR);
     File* f = storage_file_alloc(storage);
@@ -256,66 +262,87 @@ static void config_save(BitchatApp* app) {
             &app->identity,
             app->clock_offset_ms,
             app->alert_mode,
-            app->cfg_buf,
-            sizeof(app->cfg_buf));
+            cfg_buf,
+            BITCHAT_CFG_BUF_SIZE);
         if(n > 0) {
-            storage_file_write(f, app->cfg_buf, n);
+            storage_file_write(f, cfg_buf, n);
         }
         storage_file_close(f);
     }
     storage_file_free(f);
     furi_record_close(RECORD_STORAGE);
+    free(cfg_buf);
 }
 
 static void config_load_or_init(BitchatApp* app) {
-    memset(&app->tmp_cfg, 0, sizeof(app->tmp_cfg));
-    snprintf(app->tmp_cfg.nickname, sizeof(app->tmp_cfg.nickname), "flipper");
-    app->tmp_cfg.alert_mode = BitchatAlertAll;
-
+    /* Heap scratch, freed before the GUI and BLE profile are started */
+    BitchatConfig* tmp_cfg = calloc(1, sizeof(BitchatConfig));
     bool loaded_presets_file = false;
+    /* Temporary file buffers; if allocation fails, defaults are used instead. */
+    char* cfg_buf = malloc(BITCHAT_CFG_BUF_SIZE);
+    char* presets_buf = malloc(BITCHAT_PRESETS_BUF_SIZE);
+    if(!tmp_cfg) {
+        /* Out of memory for the scratch: start with defaults and fresh keys */
+        free(cfg_buf);
+        free(presets_buf);
+        bitchat_presets_init_defaults(&app->presets);
+        app->alert_mode = BitchatAlertAll;
+        uint8_t ed_seed[ED25519_SEED_SIZE];
+        uint8_t noise_priv[X25519_KEY_SIZE];
+        furi_hal_random_fill_buf(ed_seed, sizeof(ed_seed));
+        furi_hal_random_fill_buf(noise_priv, sizeof(noise_priv));
+        bitchat_identity_init(&app->identity, ed_seed, noise_priv, "flipper");
+        return;
+    }
+    snprintf(tmp_cfg->nickname, sizeof(tmp_cfg->nickname), "flipper");
+    tmp_cfg->alert_mode = BitchatAlertAll;
 
     Storage* storage = furi_record_open(RECORD_STORAGE);
     File* f = storage_file_alloc(storage);
-    if(storage_file_open(f, BITCHAT_CONFIG_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
-        size_t r = storage_file_read(f, app->cfg_buf, sizeof(app->cfg_buf) - 1);
-        app->cfg_buf[r] = '\0';
+    if(cfg_buf && storage_file_open(f, BITCHAT_CONFIG_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
+        size_t r = storage_file_read(f, cfg_buf, BITCHAT_CFG_BUF_SIZE - 1);
+        cfg_buf[r] = '\0';
         storage_file_close(f);
-        bitchat_config_parse(app->cfg_buf, &app->tmp_cfg);
+        bitchat_config_parse(cfg_buf, tmp_cfg);
     }
 
-    if(storage_file_open(f, BITCHAT_PRESETS_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
-        size_t r = storage_file_read(f, app->presets_buf, sizeof(app->presets_buf) - 1);
-        app->presets_buf[r] = '\0';
+    if(presets_buf &&
+       storage_file_open(f, BITCHAT_PRESETS_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
+        size_t r = storage_file_read(f, presets_buf, BITCHAT_PRESETS_BUF_SIZE - 1);
+        presets_buf[r] = '\0';
         storage_file_close(f);
-        loaded_presets_file = bitchat_presets_parse_buffer(&app->presets, app->presets_buf, r);
+        loaded_presets_file = bitchat_presets_parse_buffer(&app->presets, presets_buf, r);
     }
     storage_file_free(f);
     furi_record_close(RECORD_STORAGE);
+    free(cfg_buf);
+    free(presets_buf);
 
     if(!loaded_presets_file) {
-        if(app->tmp_cfg.cfg_presets.count > 0) {
-            app->presets = app->tmp_cfg.cfg_presets;
+        if(tmp_cfg->cfg_presets.count > 0) {
+            app->presets = tmp_cfg->cfg_presets;
         } else {
             bitchat_presets_init_defaults(&app->presets);
         }
     }
 
-    app->alert_mode = app->tmp_cfg.alert_mode;
-    if(app->tmp_cfg.has_clock_offset) {
-        app->clock_offset_ms = app->tmp_cfg.clock_offset_ms;
+    app->alert_mode = tmp_cfg->alert_mode;
+    if(tmp_cfg->has_clock_offset) {
+        app->clock_offset_ms = tmp_cfg->clock_offset_ms;
     }
-    if(!app->tmp_cfg.has_ed_seed) {
-        furi_hal_random_fill_buf(app->tmp_cfg.ed_seed, sizeof(app->tmp_cfg.ed_seed));
+    if(!tmp_cfg->has_ed_seed) {
+        furi_hal_random_fill_buf(tmp_cfg->ed_seed, sizeof(tmp_cfg->ed_seed));
     }
-    if(!app->tmp_cfg.has_noise_priv) {
-        furi_hal_random_fill_buf(app->tmp_cfg.noise_priv, sizeof(app->tmp_cfg.noise_priv));
+    if(!tmp_cfg->has_noise_priv) {
+        furi_hal_random_fill_buf(tmp_cfg->noise_priv, sizeof(tmp_cfg->noise_priv));
     }
 
     bitchat_identity_init(
-        &app->identity, app->tmp_cfg.ed_seed, app->tmp_cfg.noise_priv, app->tmp_cfg.nickname);
-    if(!app->tmp_cfg.has_ed_seed || !app->tmp_cfg.has_noise_priv) {
+        &app->identity, tmp_cfg->ed_seed, tmp_cfg->noise_priv, tmp_cfg->nickname);
+    if(!tmp_cfg->has_ed_seed || !tmp_cfg->has_noise_priv) {
         config_save(app);
     }
+    free(tmp_cfg);
 }
 
 /* =========================================================================
@@ -469,9 +496,9 @@ static bool worker_post_event(
 
 static void worker_send_packet(BitchatApp* app, const BitchatPacket* pkt) {
     if(!app->ble_profile || !bitchat_ble_is_subscribed(app->ble_profile)) return;
-    size_t wlen = bitchat_packet_encode(pkt, false, app->tx_wire, sizeof(app->tx_wire));
+    size_t wlen = bitchat_packet_encode(pkt, false, app->wire_scratch, sizeof(app->wire_scratch));
     if(wlen == 0) return;
-    bitchat_ble_send_packet(app->ble_profile, app->tx_wire, wlen);
+    bitchat_ble_send_packet(app->ble_profile, app->wire_scratch, wlen);
 }
 
 static void worker_send_announce(BitchatApp* app) {
@@ -592,8 +619,8 @@ static void worker_send_encrypted_dm_now(
            0,
            app->noise_pt_buf,
            pt_len,
-           app->noise_ct_buf,
-           sizeof(app->noise_ct_buf),
+           app->wire_scratch,
+           sizeof(app->wire_scratch),
            &ct_len)) {
         return;
     }
@@ -602,7 +629,7 @@ static void worker_send_encrypted_dm_now(
            &app->identity,
            sess->peer_id,
            app_next_tx_ts_ms(app),
-           app->noise_ct_buf,
+           app->wire_scratch,
            ct_len,
            &app->tx_pkt)) {
         bitchat_dedup_check_and_add(&app->dedup, &app->tx_pkt);
@@ -647,14 +674,14 @@ static void worker_send_message(BitchatApp* app, const char* text) {
             app->identity.noise_pub);
         size_t m1_len = 0;
         bool ok = bc_noise_hs_write_msg(
-            &sess->hs, e_rng, NULL, 0, app->noise_hs_buf, sizeof(app->noise_hs_buf), &m1_len);
+            &sess->hs, e_rng, NULL, 0, app->noise_pt_buf, sizeof(app->noise_pt_buf), &m1_len);
         memset(e_rng, 0, sizeof(e_rng));
         if(ok &&
            bitchat_build_noise_handshake(
                &app->identity,
                sess->peer_id,
                app_next_tx_ts_ms(app),
-               app->noise_hs_buf,
+               app->noise_pt_buf,
                m1_len,
                &app->tx_pkt)) {
             sess->state = NoiseSessHandshaking;
@@ -710,14 +737,14 @@ static void worker_handle_noise_handshake(BitchatApp* app, const BitchatPacket* 
         furi_hal_random_fill_buf(e_rng, sizeof(e_rng));
         size_t m2_len = 0;
         bool ok = bc_noise_hs_write_msg(
-            &sess->hs, e_rng, NULL, 0, app->noise_hs_buf, sizeof(app->noise_hs_buf), &m2_len);
+            &sess->hs, e_rng, NULL, 0, app->noise_pt_buf, sizeof(app->noise_pt_buf), &m2_len);
         memset(e_rng, 0, sizeof(e_rng));
         if(ok &&
            bitchat_build_noise_handshake(
                &app->identity,
                sess->peer_id,
                app_next_tx_ts_ms(app),
-               app->noise_hs_buf,
+               app->noise_pt_buf,
                m2_len,
                &app->tx_pkt)) {
             bitchat_dedup_check_and_add(&app->dedup, &app->tx_pkt);
@@ -745,7 +772,7 @@ static void worker_handle_noise_handshake(BitchatApp* app, const BitchatPacket* 
         }
         size_t m3_len = 0;
         if(!bc_noise_hs_write_msg(
-               &sess->hs, NULL, NULL, 0, app->noise_hs_buf, sizeof(app->noise_hs_buf), &m3_len)) {
+               &sess->hs, NULL, NULL, 0, app->noise_pt_buf, sizeof(app->noise_pt_buf), &m3_len)) {
             bc_noise_hs_clear(&sess->hs);
             sess->state = NoiseSessNone;
             sync_dm_target_to_view(app);
@@ -755,7 +782,7 @@ static void worker_handle_noise_handshake(BitchatApp* app, const BitchatPacket* 
                &app->identity,
                sess->peer_id,
                app_next_tx_ts_ms(app),
-               app->noise_hs_buf,
+               app->noise_pt_buf,
                m3_len,
                &app->tx_pkt)) {
             bitchat_dedup_check_and_add(&app->dedup, &app->tx_pkt);
@@ -841,14 +868,14 @@ static void worker_handle_noise_encrypted(BitchatApp* app, const BitchatPacket* 
                    0,
                    app->noise_pt_buf,
                    ack_pt_len,
-                   app->noise_ct_buf,
-                   sizeof(app->noise_ct_buf),
+                   app->wire_scratch,
+                   sizeof(app->wire_scratch),
                    &ack_ct_len) &&
                bitchat_build_noise_encrypted(
                    &app->identity,
                    sess->peer_id,
                    app_next_tx_ts_ms(app),
-                   app->noise_ct_buf,
+                   app->wire_scratch,
                    ack_ct_len,
                    &app->tx_pkt)) {
                 bitchat_dedup_check_and_add(&app->dedup, &app->tx_pkt);
@@ -968,12 +995,12 @@ static void worker_handle_decoded_packet(BitchatApp* app, const BitchatPacket* p
                &app->frag_tbl,
                pkt,
                app_now_ms(app),
-               app->rx_reassembled,
-               sizeof(app->rx_reassembled),
+               app->wire_scratch,
+               sizeof(app->wire_scratch),
                &rlen)) {
-            if(bitchat_packet_decode(app->rx_reassembled, rlen, &app->rx_inner_pkt) &&
-               app->rx_inner_pkt.type != BITCHAT_TYPE_FRAGMENT) {
-                worker_handle_nonfrag_packet(app, &app->rx_inner_pkt);
+            if(bitchat_packet_decode(app->wire_scratch, rlen, &app->rx_pkt) &&
+               app->rx_pkt.type != BITCHAT_TYPE_FRAGMENT) {
+                worker_handle_nonfrag_packet(app, &app->rx_pkt);
             }
         }
         return;
@@ -1850,6 +1877,10 @@ int32_t bitchat_stock_app(void* p) {
     UNUSED(p);
 
     BitchatApp* app = calloc(1, sizeof(BitchatApp));
+    if(!app) {
+        FURI_LOG_E(TAG, "Out of memory allocating app state");
+        return -1;
+    }
     bitchat_dedup_init(&app->dedup);
     bitchat_frag_init(&app->frag_tbl);
     config_load_or_init(app);
